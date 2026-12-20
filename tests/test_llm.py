@@ -545,6 +545,18 @@ def test_layers_on_cpu_streams_the_decoder_blocks(device):
     assert all(parameter.device.type == "cpu" for parameter in model.blocks.parameters())
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_layers_on_cpu_streams_codes_only_layers(device):
+    model = tiny_lm()
+    ids = torch.randint(0, 32, (2, 9))
+    freeze_model(model, posit8_es1, group_size=8)
+    expected = model(ids).logits
+    with layers_on_cpu(model, device) as layers:
+        out = model(ids.to(device)).logits
+        assert all(buffer.device.type == "cpu" for layer in layers for buffer in layer.buffers())  # streamed back
+    assert torch.allclose(out.cpu(), expected, atol=1e-4)
+
+
 def test_decoder_layers_is_the_heaviest_module_list():
     assert decoder_layers(tiny_lm()) is not None
     with pytest.raises(ValueError, match="decoder"):

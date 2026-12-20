@@ -31,7 +31,7 @@ def layers_on_cpu(model: nn.Module, device):
     """
     device = torch.device(device)
     layers = decoder_layers(model)
-    inside = {id(parameter) for parameter in layers.parameters()}
+    inside = {id(tensor) for tensor in list(layers.parameters()) + list(layers.buffers())}  # codes-only layers hold buffers
     for tensor in list(model.parameters()) + list(model.buffers()):
         if id(tensor) not in inside:
             tensor.data = tensor.data.to(device)
