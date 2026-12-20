@@ -248,6 +248,39 @@ It pays for this with weight error, larger than round-to-nearest's in every
 row (2.07% against 1.74% for `posit8_es1` in groups of 128). ARC-Easy stays
 within noise throughout.
 
+### Qwen3.5-9B through the codes-only runtime
+
+A model too large for the card is measured with `--offload --frozen`: the
+decoder layers stream from the CPU through the GPU one at a time, and the
+quantized weights run as codes-only layers instead of being written into the
+float model. Qwen3.5-9B is a vision-language model; only its language half is
+loaded, every linear but the output head: 6.9 billion weights across 248
+linear layers. Round-to-nearest in groups of 128, on the same card and test
+sets.
+
+| weights | perplexity | ARC-Easy acc | acc norm | weight error | size vs bf16 |
+| --- | --- | --- | --- | --- | --- |
+| bf16 | 7.9823 | 0.832 | 0.746 | | 100% |
+| posit8_es1, groups of 128 | 7.9395 | 0.823 | 0.739 | 1.74% | 50.4% |
+| posit8_es0, groups of 128 | 8.0263 | 0.830 | 0.740 | 2.02% | 50.4% |
+
+The linears take 6.9 GB as codes against 13.8 GB; a complete file of the
+model, everything else kept as it is, is 11.0 GB against 17.9 GB in bf16.
+`posit8_es1` measures half a percent *below* the bf16 model here, and
+`posit8_es0` half a percent above: at this size the exponent bit is worth
+keeping. I would not count on rounding improving a model from one run on one
+test set; the result that matters is that at half the size `posit8_es1` loses
+nothing measurable. ARC-Easy moves by five questions at most, within its noise.
+The same codes-only model measured 8.8912 and 8.8867 on a slice of the test
+set in two runs that differed only in batch size, so differences under about
+0.005 are noise here too.
+
+The run writes a complete file per configuration. Checked afterwards on the
+`posit8_es1` file: it holds the same codes as quantizing the model again,
+tensor for tensor (427 of 427, the others byte for byte), and a model frozen
+from the file computes logits identical to those of the codes-only model
+measured in memory (largest difference 0, on logits up to 22.8).
+
 ## Command line
 
 ```bash
@@ -258,12 +291,17 @@ python -m positron inspect net.pnn [--json]
 python -m positron prepare-data data/eval                 # evaluation sets as files, for offline machines
 python -m positron llm --model Qwen/Qwen2.5-1.5B-Instruct --formats posit8_es1 --int-bits 8 --group-size 0,256,128,64
 python -m positron llm --model Qwen/Qwen2.5-1.5B-Instruct --methods gptq --export out/ --json report.json
+python -m positron llm --model Qwen/Qwen3.5-9B --offload --frozen --skip lm_head,visual --formats posit8_es1,posit8_es0 --export out/
 ```
 
 `llm` loads a model once, measures it as it is, then quantizes and measures it
 again for every combination of the lists given, restoring the weights between
-runs. `--offload` streams the decoder layers from the CPU through the GPU one
-at a time, slow but enough for a model larger than the card. For a
+runs. `--frozen` measures the posit configurations through codes-only layers
+rather than through the float model, so no copy of the original weights is
+kept. `--offload` streams the decoder layers from the CPU through the GPU one
+at a time, slow but enough for a model larger than the card; the model is read
+through the page cache, so with less memory available than its weights take,
+every pass re-reads it from disk. For a
 vision-language model such as Qwen3.5, `--skip lm_head,visual` leaves the
 vision tower in float along with the output head. `--memory-floor 8` ends a
 run once the system has less than that many GB available (Linux), so one that
