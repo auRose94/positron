@@ -197,6 +197,18 @@ def test_report_numbers():
     json.dumps(report.to_dict(), allow_nan=False)  # strict JSON, even with the infinite SNR
 
 
+def test_report_keeps_one_scale_exponent_per_group():
+    """A report lists the scales a tensor stores, one per group: not one per weight.
+
+    For a language model's weights the per-weight list is gigabytes of Python.
+    """
+    layer = pt.PositLinear(50, 4, config=pt.PositConfig(weight=posit16, group_size=10))
+    info = {t.name: t for t in pt.describe_model(layer).tensors}["weight"]
+    assert info.count == 200 and len(info.scale_exp) == 4 * 5
+    report = pt.describe_codes("t", torch.arange(6).reshape(2, 3), posit8, torch.tensor([-3, -4]))
+    assert report.scale_exp == [-3, -4]
+
+
 def test_no_posit_tensors_is_all_raw():
     model = pt.MLP(3, (4,), 2, config=pt.FLOAT)
     report = pt.describe_model(model)

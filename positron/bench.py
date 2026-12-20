@@ -293,22 +293,47 @@ def benchmark(
             row["size_vs_original"] = row["stored_bytes"] / original_bytes
             report["rows"].append(row)
             log(_row(row))
+            del quantized  # before the next configuration is quantized: two sets of codes never sit in memory together
         return report
     finally:
         originals.release()
 
 
+class _FileLayers:
+    """The layers a weight file holds codes for, each read from the file when asked for by name.
+
+    What :func:`positron.freeze_from_stored` takes as ``stored``, without
+    holding every tensor's codes at once: read back they are int64, several
+    times the size of the file.
+    """
+
+    def __init__(self, weight_file: WeightFile) -> None:
+        self.weight_file = weight_file
+        self.records = {
+            record[0][: -len(".weight")]: record
+            for record in weight_file.header["tensors"]
+            if is_posit(record) and len(record[1]) == 2
+        }
+
+    def __bool__(self) -> bool:
+        return bool(self.records)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.records
+
+    def __getitem__(self, name: str):
+        record = self.records[name]
+        return stored_codes(record, self.weight_file.blob(record))
+
+
 def freeze_from_file(model, path, compute_dtype=None) -> int:
     """Replace ``model``'s linears by codes-only posit layers holding exactly what a weight file stores.
 
-    Returns the stored bytes.  ``model`` must be the model the file was made from.
+    Returns the stored bytes.  ``model`` must be the model the file was made
+    from.  The file is read one tensor at a time, each dropped once its layer
+    is built.
     """
-    weight_file = WeightFile(path)
-    stored = {
-        record[0][: -len(".weight")]: stored_codes(record, weight_file.blob(record))
-        for record in weight_file.header["tensors"]
-        if is_posit(record) and len(record[1]) == 2
-    }
+    stored = _FileLayers(WeightFile(path))
     if not stored:
         raise ValueError(f"{path} holds no posit weights")
     return freeze_from_stored(model, stored, compute_dtype)

@@ -37,7 +37,7 @@ class TensorInfo:
     n: int | None = None
     es: int | None = None
     dtype: str | None = None  # raw tensors only
-    scale_exp: list[int] = field(default_factory=list)
+    scale_exp: list[int] = field(default_factory=list)  # one per group of inputs, as stored
     code_entropy_bits: float | None = None  # Shannon entropy of the stored codes
     regime_counts: list[tuple[int, int]] = field(default_factory=list)  # (regime, count)
     max_abs_error: float | None = None  # versus the float master weights
@@ -165,9 +165,12 @@ def describe_codes(
     master: torch.Tensor | None = None,
     stored_bytes: int | None = None,
 ) -> TensorInfo:
-    """Describe a tensor stored as posit codes under the scale exponents ``scale_exp`` (one per group).
+    """Describe a tensor stored as posit codes under the scale exponents ``scale_exp``.
 
-    ``stored_bytes`` overrides the codes' own size, for a file that also holds the scales.
+    ``scale_exp`` is one exponent per group of inputs (or per output
+    channel), as stored, and that is what the report lists: one per weight
+    would be a list the size of the tensor.  ``stored_bytes`` overrides the
+    codes' own size, for a file that also holds the scales.
     """
     exp = expand_exponents(scale_exp, tuple(codes.shape))
     values = torch.ldexp(decode(codes, fmt), exp)
@@ -183,7 +186,7 @@ def describe_codes(
         format=fmt.name,
         n=fmt.n,
         es=fmt.es,
-        scale_exp=exp.reshape(-1).tolist(),
+        scale_exp=scale_exp.reshape(-1).tolist(),
         code_entropy_bits=_entropy_bits(codes, fmt),
         regime_counts=_regime_counts(codes, fmt),
         **_stats(values),

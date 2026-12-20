@@ -39,6 +39,18 @@ def _token_nll(logits: torch.Tensor, labels: torch.Tensor, chunk: int = 256) -> 
     return nll.view(labels.shape[0], -1).sum(dim=1)
 
 
+def _sequence_nll(model, input_ids: torch.Tensor, labels: torch.Tensor, **kwargs) -> torch.Tensor:
+    """Each sequence's summed negative log-likelihood for one batch.
+
+    The logits are this function's alone, so they are gone before the caller's
+    next batch is computed.  A head over a large vocabulary makes several
+    gigabytes of them per batch; held in the caller they would meet the next
+    batch's.
+    """
+    logits = model(input_ids=input_ids, use_cache=False, **kwargs).logits
+    return _token_nll(logits, labels)
+
+
 @torch.no_grad()
 def perplexity(model, tokenizer, text: str, max_length: int = 2048, stride: int = 1024, batch_size: int = 2) -> float:
     """Perplexity over ``text``: the mean negative log-likelihood of its tokens under sliding windows.
@@ -68,8 +80,7 @@ def perplexity(model, tokenizer, text: str, max_length: int = 2048, stride: int 
         for group in groups:
             input_ids = torch.stack([w[0] for w in group]).to(device)
             labels = torch.stack([w[1] for w in group]).to(device)
-            logits = model(input_ids=input_ids, use_cache=False).logits
-            total += _token_nll(logits, labels).sum()
+            total += _sequence_nll(model, input_ids, labels).sum()
             count += int((labels[:, 1:] != -100).sum())
     return math.exp(total.item() / count)
 
@@ -92,8 +103,7 @@ def loglikelihoods(model, tokenizer, contexts: list[str], continuations: list[st
         attention = torch.zeros_like(input_ids)  # by length: a real token may equal the padding id
         for row, sequence in enumerate(batch):
             attention[row, : len(sequence)] = 1
-        logits = model(input_ids=input_ids.to(device), attention_mask=attention.to(device), use_cache=False).logits
-        nll = _token_nll(logits, labels.to(device))
+        nll = _sequence_nll(model, input_ids.to(device), labels.to(device), attention_mask=attention.to(device))
         scores.extend((-nll).tolist())
     return torch.tensor(scores, dtype=torch.float64)
 

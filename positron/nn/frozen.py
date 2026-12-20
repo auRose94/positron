@@ -42,8 +42,10 @@ class PositWeightLinear(nn.Module):
         self.compute_dtype = compute_dtype
         self._mask = (1 << fmt.n) - 1
         storage = next(dtype for bits, dtype in _STORAGE if fmt.n <= bits)
-        # codes above the signed range wrap to their bit pattern and are unmasked on the way out
-        self.register_buffer("weight_codes", codes.detach().to(torch.int64).to(storage))
+        codes = codes.detach()
+        if codes.dtype != storage:  # codes above the signed range wrap to their bit pattern and are unmasked on the way out
+            codes = codes.to(torch.int64).to(storage)
+        self.register_buffer("weight_codes", codes)  # codes already in their stored form are kept, not copied
         self.register_buffer("weight_exponents", exponents.detach().to(torch.int16))
         self.register_buffer("bias", None if bias is None else bias.detach().to(compute_dtype).clone())
 
@@ -99,6 +101,10 @@ def freeze_from_stored(
     nothing is rounded again.  Returns the stored bytes.  ``aside``, a dict,
     receives the linears that were replaced with their weights untouched, to
     be put back with :func:`positron.nn.set_submodule`.
+
+    Each layer sits where the one it replaces did, and codes already in their
+    stored form are shared rather than copied, so freezing costs no memory
+    beyond what the codes took.
     """
     total = 0
     for name, module in list(model.named_modules()):
@@ -106,7 +112,8 @@ def freeze_from_stored(
             continue
         codes, fmt, exponents = stored[name]
         dtype = compute_dtype or default_compute_dtype(module.weight.dtype, fmt)
-        frozen = PositWeightLinear(codes, exponents, fmt, getattr(module, "bias", None), dtype)
+        device = module.weight.device
+        frozen = PositWeightLinear(codes.to(device), exponents.to(device), fmt, getattr(module, "bias", None), dtype)
         set_submodule(model, name, frozen)
         if aside is not None:
             aside[name] = module

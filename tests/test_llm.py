@@ -6,6 +6,7 @@ import math
 import random
 from pathlib import Path
 from types import SimpleNamespace
+import weakref
 
 import pytest
 import torch
@@ -13,6 +14,8 @@ from torch import nn
 import torch.nn.functional as F
 
 import positron as pt
+import positron.bench
+import positron.nn.frozen
 from positron.bench import (
     OriginalWeights,
     QuantConfig,
@@ -21,6 +24,7 @@ from positron.bench import (
     freeze_from_file,
     parse_configs,
     relative_error,
+    stored_layers,
     stored_weights,
 )
 from positron.evaluate import arc_easy, calibration_batches, loglikelihoods, perplexity
@@ -85,6 +89,21 @@ class Fixed(nn.Module):
 
     def forward(self, input_ids, attention_mask=None, use_cache=False):
         return SimpleNamespace(logits=self.logits.expand(*input_ids.shape, -1))
+
+
+class Brief(nn.Module):
+    """A language model that refuses a batch while the logits of the one before are still alive."""
+
+    def __init__(self, vocab):
+        super().__init__()
+        self.table = nn.Parameter(torch.randn(vocab, vocab), requires_grad=False)
+        self.previous = None
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False):
+        assert self.previous is None or self.previous() is None, "the batch before still holds its logits"
+        logits = self.table[input_ids]  # a tensor of its own, each call
+        self.previous = weakref.ref(logits)
+        return SimpleNamespace(logits=logits)
 
 
 class Block(nn.Module):
@@ -249,6 +268,15 @@ def test_arc_easy_scores_like_the_evaluation_harness(tmp_path):
     scores = arc_easy(Fixed(logits), words, "validation", batch_size=2, data_dir=tmp_path)
     assert scores == {"acc": acc / 3, "acc_norm": acc_norm / 3, "n": 3}
     assert arc_easy(Fixed(logits), words, "validation", limit=2, batch_size=2, data_dir=tmp_path)["n"] == 2
+
+
+def test_evaluation_holds_one_batch_of_logits_at_a_time():
+    """The batch before's logits are released before the next batch runs: the peak is one batch's, not two."""
+    torch.manual_seed(0)
+    words = Words(corpus(0, 40))
+    model = Brief(words.vocab_size)
+    assert perplexity(model, words, corpus(1, 60), max_length=8, stride=4, batch_size=2) > 1
+    assert loglikelihoods(model, words, ["w1 w2"] * 5, [" w3"] * 5, batch_size=2).shape == (5,)
 
 
 def test_calibration_batches_are_seeded_windows():
@@ -517,6 +545,24 @@ def test_freezing_puts_the_originals_back_untouched():
     assert torch.equal(model(ids).logits, expected)
 
 
+def test_freezing_shares_the_codes_it_is_given():
+    """A frozen layer keeps the codes it was handed rather than a copy: freezing a quantized model costs no memory."""
+    model = tiny_lm()
+    quantized = quantize_linears(model, posit8_es1, group_size=8)
+    freeze_from_stored(model, stored_layers(quantized))
+    for name, weight in quantized.items():
+        assert model.get_submodule(name).weight_codes.data_ptr() == weight.codes.data_ptr()
+
+
+def test_a_frozen_layer_sits_where_the_layer_it_replaced_did():
+    model = tiny_lm()
+    quantized = quantize_linears(model, posit8_es1, group_size=8)
+    model.to("meta")  # a second device, without one: it only records where a tensor lives
+    freeze_from_stored(model, stored_layers(quantized))
+    for name in quantized:
+        assert model.get_submodule(name).weight_codes.device.type == "meta"
+
+
 def test_frozen_layers_hold_exactly_what_a_file_stores(tmp_path):
     model = tiny_lm()
     hessians = collect_hessians(model, target_linears(model), calibration(Words(corpus(0, 40))))
@@ -696,6 +742,50 @@ def test_benchmark_measures_restores_and_exports(tmp_path, frozen):
     assert not list((tmp_path / "scratch").glob("*.pt"))
     table = format_report(report)
     assert "baseline" in table and all(row["config"] in table for row in report["rows"])
+
+
+def test_freeze_from_file_freezes_each_layer_as_it_is_read(tmp_path, monkeypatch):
+    """A file is read one tensor at a time, each dropped once its layer is built: one larger than memory can be frozen from."""
+    quantized = quantize_linears(tiny_lm(), posit8_es1, group_size=8)
+    path = tmp_path / "rtn.pnn"
+    pt.save(tiny_lm(), path, quantized=stored_weights(quantized))
+    events = []
+    read, replace = pt.WeightFile.blob, positron.nn.frozen.set_submodule
+    monkeypatch.setattr(pt.WeightFile, "blob", lambda self, record: events.append("read") or read(self, record))
+    monkeypatch.setattr(positron.nn.frozen, "set_submodule", lambda model, name, layer: (events.append("layer"), replace(model, name, layer))[1])
+
+    frozen = tiny_lm()
+    assert freeze_from_file(frozen, path) == sum(q.codes.numel() + 2 * q.exponents.numel() for q in quantized.values())
+    assert events == ["read", "layer"] * len(quantized)
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_benchmark_drops_each_configuration_before_quantizing_the_next(tmp_path, frozen, monkeypatch):
+    """Two configurations' codes never sit in memory together: for a large model that is the whole machine."""
+    model, words = lm_with_data(tmp_path)
+    previous, real = [], positron.bench.quantize_linears
+
+    def quantize(*args, **kwargs):
+        assert not previous or all(gone() is None for gone in previous.pop()), "the configuration before still holds its codes"
+        quantized = real(*args, **kwargs)
+        previous.append([weakref.ref(weight) for weight in quantized.values()])
+        return quantized
+
+    monkeypatch.setattr(positron.bench, "quantize_linears", quantize)
+    report = benchmark(
+        model,
+        words,
+        [QuantConfig(posit8_es1, group_size=8)] * 2,
+        data_dir=tmp_path,
+        calibration=4,
+        seq_len=12,
+        batch_size=2,
+        eval_chars=600,
+        frozen=frozen,
+        scratch_dir=tmp_path / "scratch",
+        log=lambda *_: None,
+    )
+    assert len(report["rows"]) == 2 and all(gone() is None for gone in previous[0])  # the last is gone too
 
 
 def test_freeze_from_file_needs_posit_weights(tmp_path):

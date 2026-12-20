@@ -181,6 +181,12 @@ layers that decode on the fly: a byte per posit8 weight, computed in
 pt.freeze_from_file(model, "qwen.pnn")        # or pt.freeze_model(model, pt.posit8_es1, 128)
 ```
 
+Memory stays flat at this scale. A codes-only layer shares the codes it is
+given instead of copying them and takes the place of the layer it replaces,
+`freeze_from_file` reads a file one tensor at a time, and evaluation scores a
+batch and drops its logits before the next one runs: over a vocabulary of a
+quarter million tokens those are gigabytes each.
+
 ### Results
 
 Qwen2.5-1.5B-Instruct, every linear but the head, round-to-nearest, measured
@@ -259,7 +265,10 @@ again for every combination of the lists given, restoring the weights between
 runs. `--offload` streams the decoder layers from the CPU through the GPU one
 at a time, slow but enough for a model larger than the card. For a
 vision-language model such as Qwen3.5, `--skip lm_head,visual` leaves the
-vision tower in float along with the output head.
+vision tower in float along with the output head. `--memory-floor 8` ends a
+run once the system has less than that many GB available (Linux), so one that
+outgrows its machine dies alone instead of tripping the kernel's OOM killer;
+a cgroup limit on top keeps it from growing that far at all.
 
 ## What is exact and what is not
 
