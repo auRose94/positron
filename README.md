@@ -121,6 +121,11 @@ how much a lossless codec could still squeeze out), `SNR dB` of the stored
 weights against the float master weights (live models only), and the regime mix,
 i.e. which posit regimes the values landed in.
 
+Files are written and read one tensor at a time, and `pt.WeightFile(path)`
+reads only the header up front, so a file never has to fit in memory next to
+its model: `positron inspect` reports on a language model's file the same way.
+A save is renamed into place only once it is complete.
+
 ## Results
 
 | task | weights | accuracy | size vs float32 |
@@ -231,7 +236,9 @@ python -m positron llm --model Qwen/Qwen2.5-1.5B-Instruct --methods gptq --expor
 `llm` loads a model once, measures it as it is, then quantizes and measures it
 again for every combination of the lists given, restoring the weights between
 runs. `--offload` streams the decoder layers from the CPU through the GPU one
-at a time, slow but enough for a model larger than the card.
+at a time, slow but enough for a model larger than the card. For a
+vision-language model such as Qwen3.5, `--skip lm_head,visual` leaves the
+vision tower in float along with the output head.
 
 ## What is exact and what is not
 
