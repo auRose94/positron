@@ -314,7 +314,7 @@ If a third-party pytest plugin on your machine is broken, disable it with
 
 ## License
 
-MIT.  See [LICENSE](LICENSE).
+Apache-2.0.  See [LICENSE](LICENSE).
 
 ## References
 
