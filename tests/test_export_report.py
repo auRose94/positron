@@ -31,6 +31,44 @@ def test_pack_bits_layout():
     assert ex.pack_bits(torch.tensor([0b10110, 0b00111]), 5) == bytes([0b10110001, 0b11000000])
 
 
+def reference_pack(codes, nbits):
+    """Bit by bit in plain Python: the layout the vectorized packer has to reproduce."""
+    stream = "".join(format(int(code), f"0{nbits}b") for code in codes)
+    stream += "0" * (-len(stream) % 8)
+    return bytes(int(stream[at : at + 8], 2) for at in range(0, len(stream), 8))
+
+
+def test_pack_unpack_across_chunk_boundaries(monkeypatch):
+    monkeypatch.setattr(ex, "_CHUNK_TARGET", 64)  # real chunks hold about a million codes; the boundaries are what matter
+    generator = torch.Generator().manual_seed(1)
+    for nbits in (1, 3, 5, 8, 12, 16, 32):
+        for count in (0, 1, 63, 64, 65, 200, 1000):
+            codes = torch.randint(0, 1 << nbits, (count,), generator=generator)
+            packed = ex.pack_bits(codes, nbits)
+            assert packed == reference_pack(codes, nbits) and len(packed) == (count * nbits + 7) // 8
+            assert torch.equal(ex.unpack_bits(packed, count, nbits), codes)
+
+
+def test_weight_file_reads_tensors_on_demand(tmp_path):
+    torch.manual_seed(0)
+    model = pt.MLP(20, (64, 32), 3, config=pt.PositConfig(weight=posit8, activation=posit8), normalize=True)
+    model.fit_normalizer(torch.randn(16, 20))
+    path = tmp_path / "model.pnn"
+    pt.save(model, path)
+    assert not list(tmp_path.glob("*.partial"))  # the file appears under its own name only once complete
+
+    header, payload = pt.read(path)
+    weight_file = pt.WeightFile(path)
+    assert weight_file.header == header and weight_file.header_bytes == pt.header_bytes(path)
+    for record in header["tensors"]:
+        assert weight_file.blob(record) == ex.tensor_bytes(record, payload)
+    assert weight_file.payload() == payload
+
+    (tmp_path / "other.bin").write_bytes(b"nope")
+    with pytest.raises(ValueError, match="not a positron"):
+        pt.WeightFile(tmp_path / "other.bin")
+
+
 def test_scale_exponents_broadcast():
     assert ex.expand_exponents(torch.tensor([-3, -1, 2]), (3, 4)).shape == (3, 1)
     assert ex.expand_exponents(torch.tensor([5]), (3, 4)).shape == ()
@@ -157,6 +195,33 @@ def test_report_numbers():
     text = report.to_table()
     assert "posit16" in text and "weight" in text and "regime mix" in text
     json.dumps(report.to_dict(), allow_nan=False)  # strict JSON, even with the infinite SNR
+
+
+def test_report_keeps_one_scale_exponent_per_group():
+    """A report lists the scales a tensor stores, one per group: not one per weight.
+
+    For a language model's weights the per-weight list is gigabytes of Python.
+    """
+    layer = pt.PositLinear(50, 4, config=pt.PositConfig(weight=posit16, group_size=10))
+    info = {t.name: t for t in pt.describe_model(layer).tensors}["weight"]
+    assert info.count == 200 and len(info.scale_exp) == 4 * 5
+    report = pt.describe_codes("t", torch.arange(6).reshape(2, 3), posit8, torch.tensor([-3, -4]))
+    assert report.scale_exp == [-3, -4]
+
+
+def test_statistics_are_gathered_slice_by_slice(monkeypatch):
+    """Statistics are accumulated in float64 over slices: a table of a billion values needs no copy of itself."""
+    monkeypatch.setattr(pt.nn.report, "_STATS_CHUNK", 1000)
+    torch.manual_seed(0)
+    values = torch.randn(2500)
+    info = pt.nn.report.describe_raw("t", values)
+    double = values.double()
+    assert info.count == 2500
+    assert (info.min, info.max) == (double.min().item(), double.max().item())
+    assert info.mean == pytest.approx(double.mean().item(), rel=1e-12)
+    assert info.std == pytest.approx(double.std().item(), rel=1e-12)  # the sample standard deviation, as before
+    assert info.zero_fraction == 0.0
+    assert pt.nn.report.describe_raw("empty", torch.zeros(0)).count == 0
 
 
 def test_no_posit_tensors_is_all_raw():

@@ -15,7 +15,7 @@ import torch
 
 from ..format import PositFormat
 from ..posit import decode, decode_parts
-from .export import collect, expand_exponents, header_bytes, header_size, is_posit, read, restore, stored_codes, tensor_bytes
+from .export import WeightFile, _entries, _length, _records_of, expand_exponents, header_size, is_posit, restore, stored_codes
 from .mlp import model_spec
 
 
@@ -37,7 +37,7 @@ class TensorInfo:
     n: int | None = None
     es: int | None = None
     dtype: str | None = None  # raw tensors only
-    scale_exp: list[int] = field(default_factory=list)
+    scale_exp: list[int] = field(default_factory=list)  # one per group of inputs, as stored
     code_entropy_bits: float | None = None  # Shannon entropy of the stored codes
     regime_counts: list[tuple[int, int]] = field(default_factory=list)  # (regime, count)
     max_abs_error: float | None = None  # versus the float master weights
@@ -113,16 +113,35 @@ def _jsonable(value):
     return value
 
 
+_STATS_CHUNK = 1 << 22  # values per slice when statistics are gathered
+
+
 def _stats(values: torch.Tensor) -> dict:
-    v = values.detach().to(torch.float64).reshape(-1)
-    if v.numel() == 0:
+    """Minimum, maximum, mean, standard deviation and zero fraction, gathered slice by slice in float64.
+
+    A language model's embedding table holds a billion values: as one float64
+    tensor that is more memory than its file is worth.
+    """
+    flat = values.detach().reshape(-1)
+    count = flat.numel()
+    if count == 0:
         return {"min": 0.0, "max": 0.0, "mean": 0.0, "std": 0.0, "zero_fraction": 0.0}
+    low, high, total, zeros = math.inf, -math.inf, 0.0, 0
+    for piece in flat.split(_STATS_CHUNK):
+        piece = piece.to(torch.float64)
+        low, high = min(low, piece.min().item()), max(high, piece.max().item())
+        total += piece.sum().item()
+        zeros += int((piece == 0).sum())
+    mean = total / count
+    deviation = 0.0
+    for piece in flat.split(_STATS_CHUNK):
+        deviation += (piece.to(torch.float64) - mean).square().sum().item()
     return {
-        "min": v.min().item(),
-        "max": v.max().item(),
-        "mean": v.mean().item(),
-        "std": v.std().item() if v.numel() > 1 else 0.0,
-        "zero_fraction": (v == 0).double().mean().item(),
+        "min": low,
+        "max": high,
+        "mean": mean,
+        "std": math.sqrt(deviation / (count - 1)) if count > 1 else 0.0,
+        "zero_fraction": zeros / count,
     }
 
 
@@ -165,9 +184,12 @@ def describe_codes(
     master: torch.Tensor | None = None,
     stored_bytes: int | None = None,
 ) -> TensorInfo:
-    """Describe a tensor stored as posit codes scaled by ``2 ** scale_exp`` per output channel.
+    """Describe a tensor stored as posit codes under the scale exponents ``scale_exp``.
 
-    ``stored_bytes`` overrides the codes' own size, for a file that also holds the scales.
+    ``scale_exp`` is one exponent per group of inputs (or per output
+    channel), as stored, and that is what the report lists: one per weight
+    would be a list the size of the tensor.  ``stored_bytes`` overrides the
+    codes' own size, for a file that also holds the scales.
     """
     exp = expand_exponents(scale_exp, tuple(codes.shape))
     values = torch.ldexp(decode(codes, fmt), exp)
@@ -183,7 +205,7 @@ def describe_codes(
         format=fmt.name,
         n=fmt.n,
         es=fmt.es,
-        scale_exp=exp.reshape(-1).tolist(),
+        scale_exp=scale_exp.reshape(-1).tolist(),
         code_entropy_bits=_entropy_bits(codes, fmt),
         regime_counts=_regime_counts(codes, fmt),
         **_stats(values),
@@ -215,32 +237,31 @@ def describe_model(model, include_error: bool = True, meta: dict | None = None) 
     With ``include_error`` the posit weights are compared with the float
     master weights the optimizer sees, giving the rounding error and SNR.
     """
-    state = dict(model.state_dict())
-    records, payload = collect(model)
     tensors = []
-    for record in records:
-        blob = tensor_bytes(record, payload)
-        if is_posit(record):
-            codes, fmt, exp = stored_codes(record, blob)
-            tensors.append(describe_codes(record[0], codes, fmt, exp, state[record[0]] if include_error else None, record[-1]))
+    entries = list(_entries(model, None))
+    for name, tensor, entry in entries:
+        if entry is None:
+            tensors.append(describe_raw(name, tensor))
         else:
-            tensors.append(describe_raw(record[0], restore(record, blob)))
-    header = header_size(records, model_spec(model), meta or {})
+            fmt, codes, exp = entry
+            tensors.append(describe_codes(name, codes, fmt, exp, tensor if include_error else None, _length(tensor, entry)))
+    header = header_size(_records_of(entries), model_spec(model), meta or {})
     return WeightReport(tensors, source=type(model).__name__, meta=meta or {}, header_bytes=header)
 
 
 def describe_file(path) -> WeightReport:
-    """Report on a weight file without needing the model's code."""
-    header, payload = read(path)
+    """Report on a weight file without needing the model's code.  Reads one tensor at a time."""
+    weight_file = WeightFile(path)
     tensors = []
-    for record in header["tensors"]:
-        blob = tensor_bytes(record, payload)
+    for record in weight_file.header["tensors"]:
+        blob = weight_file.blob(record)
         if is_posit(record):
             codes, fmt, exp = stored_codes(record, blob)
             tensors.append(describe_codes(record[0], codes, fmt, exp, stored_bytes=record[-1]))
         else:
             tensors.append(describe_raw(record[0], restore(record, blob)))
-    return WeightReport(tensors, source=str(path), meta=header.get("meta", {}), header_bytes=header_bytes(path))
+    meta = weight_file.header.get("meta", {})
+    return WeightReport(tensors, source=str(path), meta=meta, header_bytes=weight_file.header_bytes)
 
 
 def _regime_mix(counts: list[tuple[int, int]]) -> str:

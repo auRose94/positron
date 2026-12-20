@@ -1,4 +1,6 @@
-"""Command line interface: python -m positron demo | train | inspect."""
+"""Command line interface: python -m positron demo | train | inspect | llm | prepare-data."""
+
+from __future__ import annotations
 
 from __future__ import annotations
 
@@ -9,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from . import data
+from . import data, evaluate
 from .format import parse_format
 from .nn import FLOAT, MLP, PositConfig, accuracy, calibrate, describe_file, describe_model, fit, save
 
@@ -43,6 +45,7 @@ def _config(args, weight: str, activation: str, gradient: str) -> PositConfig | 
         gradient=parse_format(gradient),
         per_channel=not getattr(args, "per_tensor", False),
         accumulator=args.accumulator,
+        group_size=getattr(args, "group_size", None),
     )
 
 
@@ -119,6 +122,90 @@ def _inspect(args) -> int:
     return 0
 
 
+def _prepare_data(args) -> int:
+    for path in evaluate.prepare_data(args.data_dir):
+        print(f"wrote {path}")
+    return 0
+
+
+def _llm(args) -> int:
+    """Quantize a pretrained language model's linears and measure what it costs."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from .bench import benchmark, format_report, parse_configs
+    from .offload import layers_on_cpu
+
+    dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[args.dtype]
+    configs = parse_configs(args.formats, args.int_bits, args.group_size, args.methods)
+    if not configs:
+        raise SystemExit("nothing to do: give --formats or --int-bits")
+
+    torch.manual_seed(0)
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype)
+    print(f"{args.model}: {type(model).__name__}, {sum(p.numel() for p in model.parameters()) / 1e9:.2f}B parameters, {args.dtype}")
+    if args.offload:
+        model.to("cpu")
+        with layers_on_cpu(model, device):
+            report = benchmark(model, tokenizer, configs, quantize_device=device, **_benchmark_options(args))
+    else:
+        model.to(device)
+        report = benchmark(model, tokenizer, configs, **_benchmark_options(args))
+    print()
+    print(format_report(report))
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, indent=2))
+        print(f"\nwrote {args.json}")
+    return 0
+
+
+def _benchmark_options(args) -> dict:
+    return dict(
+        source=args.model,
+        data_dir=args.data_dir,
+        calibration=args.calibration,
+        seq_len=args.seq_length,
+        batch_size=args.batch_size,
+        arc_split=None if args.arc_limit == 0 else "validation",
+        arc_limit=args.arc_limit or None,
+        eval_chars=args.eval_chars,
+        export_dir=args.export,
+        gptq_options={"damping": args.damping},
+        skip=tuple(pattern for pattern in args.skip.split(",") if pattern),
+        arc_batch_size=args.arc_batch_size,
+        frozen=args.frozen,
+        scratch_dir=args.scratch_dir,
+        memory_floor=args.memory_floor,
+    )
+
+
+_LLM_ARGUMENTS = (
+    ("--device", {"default": None, "help": "where to run (default: cuda if available, else cpu)"}),
+    ("--dtype", {"default": "bfloat16", "choices": ("float16", "bfloat16", "float32"), "help": "dtype of the float model"}),
+    ("--formats", {"default": "posit8_es1", "help": "comma-separated posit formats for the weights, e.g. posit8_es1,posit16"}),
+    ("--int-bits", {"default": "", "help": "comma-separated widths of uniform integer baselines, e.g. 8,4"}),
+    ("--group-size", {"default": "128", "help": "inputs per weight scale, comma-separated to compare several; 0 for one scale per output channel"}),
+    ("--methods", {"default": "rtn", "help": "comma-separated: rtn (round-to-nearest), gptq (needs calibration)"}),
+    ("--calibration", {"type": int, "default": 128, "help": "calibration sequences for gptq"}),
+    ("--seq-length", {"type": int, "default": 2048}),
+    ("--batch-size", {"type": int, "default": 2, "help": "sequences per forward pass"}),
+    ("--damping", {"type": float, "default": 0.01, "help": "gptq Hessian damping"}),
+    ("--data-dir", {"default": "data/eval", "help": "directory of prepared evaluation data (see prepare-data)"}),
+    ("--arc-limit", {"type": int, "default": None, "help": "ARC-Easy questions to score (0 skips the task)"}),
+    ("--arc-batch-size", {"type": int, "default": 16, "help": "answer continuations per forward pass when scoring ARC-Easy"}),
+    ("--skip", {"default": "lm_head", "help": "comma-separated name patterns of linears to leave in float (a vision tower: add visual)"}),
+    ("--frozen", {"action": "store_true", "help": "measure posit configurations through codes-only layers; the float weights are never touched (half the bytes to stream with --offload)"}),
+    ("--scratch-dir", {"default": "positron-scratch", "help": "where originals that no checkpoint can supply are written to disk instead of memory"}),
+    ("--memory-floor", {"type": float, "default": 1.5, "help": "end the run if the system's available memory drops below this many GB (0 disables)"}),
+    ("--eval-chars", {"type": int, "default": None, "help": "truncate the test text for a quick look"}),
+    ("--export", {"default": None, "help": "directory to write each posit model's weight file to"}),
+    ("--json", {"default": None, "help": "write the results to this file"}),
+    ("--offload", {"action": "store_true", "help": "keep decoder layers on the CPU for models larger than the device"}),
+)
+
+
 def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--device", default="cpu", help="cpu or cuda")
     parser.add_argument("--seed", type=int, default=0)
@@ -129,6 +216,7 @@ def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nonlinearity", default="relu", choices=("relu", "tanh", "gelu", "sigmoid"))
     parser.add_argument("--accumulator", choices=("float32", "float64"), default="float64", help="multiply-accumulate dtype; float64 matches the quire")
     parser.add_argument("--calibrate", action="store_true", help="size activation scales from the data before training")
+    parser.add_argument("--group-size", type=int, help="one weight scale per this many inputs, instead of per channel")
     parser.add_argument("--no-normalize", dest="normalize", action="store_false", help="do not standardize the inputs")
     parser.add_argument("--verbose", action="store_true", help="print a line per epoch")
 
@@ -153,6 +241,16 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--per-tensor", action="store_true", help="one weight scale per tensor instead of per channel")
     train.add_argument("--out", help="where to save the model (.pnn)")
     train.set_defaults(function=_train_command)
+
+    prepare = commands.add_parser("prepare-data", help="download the evaluation sets as files, for offline machines")
+    prepare.add_argument("data_dir", nargs="?", default="data/eval")
+    prepare.set_defaults(function=_prepare_data)
+
+    llm = commands.add_parser("llm", help="quantize a pretrained language model's linears and measure the cost")
+    llm.add_argument("--model", required=True, help="checkpoint directory or Hugging Face name")
+    for flag, options in _LLM_ARGUMENTS:
+        llm.add_argument(flag, **options)
+    llm.set_defaults(function=_llm, device=None)
 
     inspect = commands.add_parser("inspect", help="weight information for a saved model, no model code needed")
     inspect.add_argument("path")

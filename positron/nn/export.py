@@ -9,15 +9,21 @@ The header names every tensor and where its bytes sit in the payload::
     [name, shape, [n, es], scale_count, offset, length]   a posit tensor
     [name, shape, dtype, offset, length]                  any other tensor, stored raw
 
-A posit tensor's bytes are one int8 scale exponent per output channel followed
-by the bit-packed codes, ``n`` bits each, so a posit8 model takes a quarter of
-the float32 payload.  Everything else (normalization buffers, activation
-scales, tensors that are not quantized) is stored raw in its own dtype.
+A posit tensor's bytes are its int8 scale exponents (one per group of inputs,
+or per output channel) followed by the bit-packed codes, ``n`` bits each, so
+a posit8 model takes a quarter of the float32 payload.  Everything else
+(normalization buffers, activation scales, tensors that are not quantized) is
+stored raw in its own dtype.
+
+Tensors are written and read one at a time, in chunks, so neither a model's
+file nor any one tensor needs a second copy of itself in memory.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import struct
 from pathlib import Path
 
@@ -28,10 +34,12 @@ from ..format import PositFormat
 from ..posit import decode
 from .convert import iter_posit_layers
 from .mlp import model_spec
+from .quantize import expand_exponents
 
 MAGIC = b"PSTN"
 VERSION = 1
 _HEADER = struct.Struct("<HI")  # version, header length
+_CHUNK_TARGET = 1 << 20  # codes per chunk when packing, bytes when unpacking
 
 _DTYPES = {
     "float16": torch.float16,
@@ -48,30 +56,54 @@ _NAMES = {v: k for k, v in _DTYPES.items()}
 _BYTE_WEIGHTS = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int64)
 
 
+def _as_bytes(uint8: torch.Tensor) -> bytes:
+    try:
+        return uint8.numpy().tobytes()
+    except (RuntimeError, TypeError):  # no numpy around: one Python int per byte is fine for small tensors
+        return bytes(uint8.tolist())
+
+
+def _packed_chunks(flat: torch.Tensor, nbits: int):
+    """``flat`` bit-packed in chunks; joined they are :func:`pack_bits`' output."""
+    if nbits == 8:
+        yield _as_bytes(flat.to(torch.uint8))  # the code is its own byte
+        return
+    group = 8 // math.gcd(8, nbits)  # codes that fill a whole number of bytes
+    step = group * max(1, _CHUNK_TARGET // group)  # so every chunk but the last is a whole number of bytes
+    shifts = torch.arange(nbits - 1, -1, -1)
+    for begin in range(0, flat.numel(), step):
+        bits = ((flat[begin : begin + step, None] >> shifts) & 1).reshape(-1)
+        padding = (-bits.numel()) % 8  # only the last chunk can need it
+        if padding:
+            bits = torch.cat([bits, torch.zeros(padding, dtype=torch.int64)])
+        yield bytes((bits.reshape(-1, 8) * _BYTE_WEIGHTS).sum(dim=1).to(torch.uint8).tolist())
+
+
 def pack_bits(codes: torch.Tensor, nbits: int) -> bytes:
-    """Pack integer codes into bytes, ``nbits`` per code, most significant bit first."""
-    flat = codes.detach().cpu().reshape(-1).to(torch.int64)
-    padding = (-(flat.numel() * nbits)) % 8  # pad the bit stream to a whole byte
-    bits = (flat[:, None] >> torch.arange(nbits - 1, -1, -1)) & 1  # (count, nbits), MSB first
-    bits = torch.cat([bits.reshape(-1), torch.zeros(padding, dtype=torch.int64)])
-    return bytes((bits.reshape(-1, 8) * _BYTE_WEIGHTS).sum(dim=1).to(torch.uint8).tolist())
+    """Pack integer codes into bytes, ``nbits`` per code, most significant bit first, zero padded to a byte."""
+    return b"".join(_packed_chunks(codes.detach().cpu().reshape(-1).to(torch.int64), nbits))
 
 
 def unpack_bits(data: bytes, count: int, nbits: int) -> torch.Tensor:
     """Inverse of :func:`pack_bits`; returns ``count`` int64 codes."""
     if count == 0:
         return torch.empty(0, dtype=torch.int64)
-    raw = torch.frombuffer(bytearray(data), dtype=torch.uint8).to(torch.int64)
-    bits = ((raw[:, None] >> torch.arange(7, -1, -1)) & 1).reshape(-1)[: count * nbits]
-    return bits.reshape(count, nbits) @ (1 << torch.arange(nbits - 1, -1, -1))
-
-
-def expand_exponents(exp: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
-    """Reshape flattened scale exponents (one per output channel, or a single one) to broadcast over ``shape``."""
-    exp = torch.as_tensor(exp, dtype=torch.int64)
-    if exp.numel() == 1:
-        return exp.reshape(())
-    return exp.view(shape[0], *([1] * (len(shape) - 1)))
+    if nbits == 8:
+        return torch.frombuffer(bytearray(data[:count]), dtype=torch.uint8).to(torch.int64)
+    group_bytes = nbits * (8 // math.gcd(8, nbits)) // 8  # bytes holding a whole number of codes
+    step = group_bytes * max(1, _CHUNK_TARGET // group_bytes)
+    raw = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+    weights = 1 << torch.arange(nbits - 1, -1, -1)
+    shifts = torch.arange(7, -1, -1)
+    out = torch.empty(count, dtype=torch.int64)
+    done = 0
+    for begin in range(0, raw.numel(), step):
+        chunk = raw[begin : begin + step].to(torch.int64)
+        take = min(chunk.numel() * 8 // nbits, count - done)
+        bits = ((chunk[:, None] >> shifts) & 1).reshape(-1)[: take * nbits]
+        out[done : done + take] = bits.reshape(take, nbits) @ weights
+        done += take
+    return out
 
 
 def _numel(shape) -> int:
@@ -85,7 +117,7 @@ def _raw_bytes(tensor: torch.Tensor) -> bytes:
     tensor = tensor.detach().cpu().contiguous()
     if tensor.dtype == torch.bool:
         tensor = tensor.to(torch.uint8)
-    return bytes(tensor.reshape(-1).view(torch.uint8).tolist())
+    return _as_bytes(tensor.reshape(-1).view(torch.uint8))
 
 
 def quantized_tensors(model: nn.Module) -> dict[str, tuple[PositFormat, torch.Tensor, torch.Tensor]]:
@@ -103,23 +135,53 @@ def quantized_tensors(model: nn.Module) -> dict[str, tuple[PositFormat, torch.Te
     return out
 
 
-def collect(model: nn.Module) -> tuple[list[list], bytes]:
-    """Serialize ``model.state_dict()`` into header records and a payload."""
-    quantized = quantized_tensors(model)
-    payload = bytearray()
-    records = []
+def _entries(model: nn.Module, quantized: dict | None):
+    """``(name, tensor, entry)`` for every tensor of ``model.state_dict()``; ``entry`` is None for a raw tensor."""
+    quantized = quantized_tensors(model) if quantized is None else quantized
     for name, tensor in model.state_dict().items():
-        offset = len(payload)
-        if name in quantized:
-            fmt, codes, exp = quantized[name]
-            scales = exp.reshape(-1).to(torch.int8).tolist()
-            payload += struct.pack(f"<{len(scales)}b", *scales)
-            payload += pack_bits(codes, fmt.n)
-            records.append([name, list(tensor.shape), [fmt.n, fmt.es], len(scales), offset, len(payload) - offset])
-        else:
-            tensor = tensor.detach().cpu().contiguous()
-            payload += _raw_bytes(tensor)
-            records.append([name, list(tensor.shape), _NAMES[tensor.dtype], offset, len(payload) - offset])
+        yield name, tensor, quantized.get(name)
+
+
+def _length(tensor: torch.Tensor, entry) -> int:
+    """Bytes a tensor takes in the payload, known before anything is serialized."""
+    if entry is None:
+        return tensor.numel() * (1 if tensor.dtype == torch.bool else tensor.element_size())
+    fmt, codes, exponents = entry
+    return exponents.numel() + (codes.numel() * fmt.n + 7) // 8
+
+
+def _record(name: str, tensor: torch.Tensor, entry, offset: int) -> list:
+    shape = list(tensor.shape)
+    if entry is None:
+        dtype = torch.uint8 if tensor.dtype == torch.bool else tensor.dtype
+        return [name, shape, _NAMES[dtype], offset, _length(tensor, entry)]
+    fmt = entry[0]
+    return [name, shape, [fmt.n, fmt.es], entry[2].numel(), offset, _length(tensor, entry)]
+
+
+def _write_entry(target, tensor: torch.Tensor, entry) -> None:
+    """Append one tensor to ``target`` in the file's layout."""
+    if entry is None:
+        target.write(_raw_bytes(tensor))
+        return
+    fmt, codes, exponents = entry
+    target.write(struct.pack(f"<{exponents.numel()}b", *exponents.reshape(-1).to(torch.int8).tolist()))
+    for chunk in _packed_chunks(codes.detach().cpu().reshape(-1).to(torch.int64), fmt.n):
+        target.write(chunk)
+
+
+def collect(model: nn.Module, quantized: dict | None = None) -> tuple[list[list], bytes]:
+    """Serialize ``model.state_dict()`` into header records and a payload held in memory.
+
+    ``quantized`` maps tensor names to ``(format, codes, scale_exponents)``;
+    by default the posit layers of ``model`` supply their own.  For a model
+    whose file would not fit in memory, :func:`save` streams the same layout.
+    """
+    quantized = quantized_tensors(model) if quantized is None else quantized
+    records, payload = [], bytearray()
+    for name, tensor, entry in _entries(model, quantized):
+        records.append(_record(name, tensor, entry, len(payload)))
+        _write_entry(payload, tensor, entry)
     return records, bytes(payload)
 
 
@@ -137,41 +199,87 @@ def header_size(records: list[dict], arch: dict, meta: dict) -> int:
     return len(MAGIC) + _HEADER.size + len(_header_blob(records, arch, meta))
 
 
+def _records_of(entries) -> list[list]:
+    """Header records for ``_entries`` output, offsets running over the payload; nothing is serialized."""
+    records, offset = [], 0
+    for name, tensor, entry in entries:
+        records.append(_record(name, tensor, entry, offset))
+        offset += records[-1][-1]
+    return records
+
+
 def measure(model: nn.Module, meta: dict | None = None) -> tuple[int, int]:
-    """``(header_bytes, payload_bytes)`` of the weight file this model would produce."""
-    records, payload = collect(model)
-    return header_size(records, model_spec(model), meta or {}), len(payload)
+    """``(header_bytes, payload_bytes)`` of the weight file this model would produce.  Writes nothing."""
+    records = _records_of(_entries(model, None))
+    return header_size(records, model_spec(model), meta or {}), sum(record[-1] for record in records)
 
 
-def save(model: nn.Module, path, meta: dict | None = None) -> int:
-    """Write the model's weights as a posit file.  Returns the number of bytes written."""
-    records, payload = collect(model)
-    blob = _header_blob(records, model_spec(model), meta or {})
-    data = MAGIC + _HEADER.pack(VERSION, len(blob)) + blob + payload
-    Path(path).write_bytes(data)
-    return len(data)
+def save(
+    model: nn.Module, path, meta: dict | None = None, *, quantized: dict | None = None, arch: dict | None = None
+) -> int:
+    """Write the model's weights as a posit file, one tensor at a time.  Returns the number of bytes written.
+
+    ``quantized`` overrides which tensors are stored as posits (see
+    :func:`collect`) and ``arch`` the architecture description in the header.
+    The file is written under a temporary name and renamed when complete, so
+    an interrupted save leaves no truncated file behind.
+    """
+    entries = list(_entries(model, quantized))
+    records = _records_of(entries)
+    blob = _header_blob(records, arch or model_spec(model), meta or {})
+    path = Path(path)
+    partial = path.with_name(path.name + ".partial")
+    with open(partial, "wb") as file:
+        file.write(MAGIC)
+        file.write(_HEADER.pack(VERSION, len(blob)))
+        file.write(blob)
+        for _, tensor, entry in entries:
+            _write_entry(file, tensor, entry)
+    os.replace(partial, path)
+    return len(MAGIC) + _HEADER.size + len(blob) + sum(record[-1] for record in records)
+
+
+class WeightFile:
+    """A posit weight file opened for reading: its header up front, each tensor's bytes read on demand.
+
+    Only the header is read when the file is opened, so a file larger than
+    memory can be inspected, reported on and loaded tensor by tensor.
+    """
+
+    def __init__(self, path) -> None:
+        self.path = Path(path)
+        with open(self.path, "rb") as file:
+            prefix = file.read(len(MAGIC) + _HEADER.size)
+            if prefix[: len(MAGIC)] != MAGIC:
+                raise ValueError(f"{path} is not a positron weight file")
+            version, length = _HEADER.unpack_from(prefix, len(MAGIC))
+            if version != VERSION:
+                raise ValueError(f"unsupported weight file version {version}")
+            self.header = json.loads(file.read(length))
+        self.header_bytes = len(MAGIC) + _HEADER.size + length
+
+    def blob(self, record: list) -> bytes:
+        """The stored bytes of one tensor."""
+        with open(self.path, "rb") as file:
+            file.seek(self.header_bytes + record[-2])
+            return file.read(record[-1])
+
+    def payload(self) -> bytes:
+        """The whole payload, header excluded."""
+        with open(self.path, "rb") as file:
+            file.seek(self.header_bytes)
+            return file.read()
 
 
 def read(path) -> tuple[dict, bytes]:
-    """Parse a posit file into its header and payload."""
-    data = Path(path).read_bytes()
-    if data[: len(MAGIC)] != MAGIC:
-        raise ValueError(f"{path} is not a positron weight file")
-    version, length = _HEADER.unpack_from(data, len(MAGIC))
-    if version != VERSION:
-        raise ValueError(f"unsupported weight file version {version}")
-    start = len(MAGIC) + _HEADER.size
-    header = json.loads(data[start : start + length])
-    return header, data[start + length :]
+    """Parse a posit file into its header and payload.  For one too large to hold, use :class:`WeightFile`."""
+    weight_file = WeightFile(path)
+    return weight_file.header, weight_file.payload()
 
 
 def header_bytes(path) -> int:
     """Size of a weight file's header, magic and length prefix included.  Reads only the prefix."""
-    with open(path, "rb") as file:
-        prefix = file.read(len(MAGIC) + _HEADER.size)
-    if prefix[: len(MAGIC)] != MAGIC:
-        raise ValueError(f"{path} is not a positron weight file")
-    return len(MAGIC) + _HEADER.size + _HEADER.unpack_from(prefix, len(MAGIC))[1]
+    return WeightFile(path).header_bytes
 
 
 def tensor_bytes(record: list, payload: bytes) -> bytes:
@@ -197,7 +305,7 @@ def restore(record: list, blob: bytes) -> torch.Tensor:
 
 
 def load(model: nn.Module, path, strict: bool = True) -> nn.Module:
-    """Copy a posit file's weights into ``model`` (in place).
+    """Copy a posit file's weights into ``model`` (in place), one tensor at a time.
 
     Posit tensors come back as their decoded values, so the model ends up
     using exactly the weights the posit model used.  A plain float model
@@ -207,13 +315,13 @@ def load(model: nn.Module, path, strict: bool = True) -> nn.Module:
     filled; stored tensors the model does not have (a plain model has no
     activation scales) are always ignored.
     """
-    header, payload = read(path)
+    weight_file = WeightFile(path)
     targets = dict(model.state_dict())
     state = {}
-    for record in header["tensors"]:
+    for record in weight_file.header["tensors"]:
         if record[0] not in targets:
             continue
-        tensor = restore(record, tensor_bytes(record, payload))
+        tensor = restore(record, weight_file.blob(record))
         state[record[0]] = tensor.to(targets[record[0]].dtype)
     missing, _ = model.load_state_dict(state, strict=False)
     if strict and missing:

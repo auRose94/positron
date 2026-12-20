@@ -9,3 +9,5 @@ data/
 .venv/
 models/
 *.log
+runs/
+positron-scratch/

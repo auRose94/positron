@@ -44,6 +44,7 @@ def main() -> int:
     parser.add_argument("--weight-format", default="posit8")
     parser.add_argument("--activation-format", default="posit8", help="or float32 to quantize weights only")
     parser.add_argument("--accumulator", choices=("float32", "float64"), default="float64")
+    parser.add_argument("--group-size", type=int, help="one weight scale per this many inputs (default: per channel)")
     parser.add_argument("--data-root", default="data")
     parser.add_argument("--out", default="mnist-posit.pnn")
     args = parser.parse_args()
@@ -75,6 +76,7 @@ def main() -> int:
         weight=pt.parse_format(args.weight_format),
         activation=pt.parse_format(args.activation_format),
         accumulator=args.accumulator,
+        group_size=args.group_size,
     )
     model = pt.quantize_model(model, config)  # in place: the float weights carry over
     before = pt.accuracy(model, x_test, y_test)
