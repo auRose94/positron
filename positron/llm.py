@@ -161,16 +161,21 @@ def gptq(weights: torch.Tensor, hessians: torch.Tensor, quantize_column, blocksi
     """
     if weights.dim() != 3 or hessians.shape != (*weights.shape[:1], weights.shape[2], weights.shape[2]):
         raise ValueError(f"expected weights (batch, rows, cols) and Hessians (batch, cols, cols), got {tuple(weights.shape)} and {tuple(hessians.shape)}")
-    W = weights.detach().to(torch.float32).clone()
-    H = hessians.detach().to(W.device, torch.float32).clone()
+    W = weights.detach().to(torch.float32)
+    if W.data_ptr() == weights.data_ptr():  # already float32: round our own copy, not the caller's
+        W = W.clone()
+    H = hessians.detach().to(W.device, torch.float32)
+    if H.data_ptr() == hessians.data_ptr():
+        H = H.clone()
     cols = W.shape[2]
     dead = torch.diagonal(H, 0, 1, 2) == 0  # inputs that never fired carry no information
     H += torch.diag_embed(dead.to(H.dtype))
-    W = W.masked_fill(dead.unsqueeze(1), 0.0)
+    W.masked_fill_(dead.unsqueeze(1), 0.0)
     average = torch.diagonal(H, 0, 1, 2).mean(-1)
     H += torch.eye(cols, device=W.device) * (damping * average).view(-1, 1, 1)
     inverse = torch.cholesky_inverse(torch.linalg.cholesky(H))
     Hinv = torch.linalg.cholesky(inverse, upper=True)
+    del inverse, H
 
     Q = torch.zeros_like(W)
     for start in range(0, cols, blocksize):
@@ -210,8 +215,11 @@ def gptq_weights(weights, hessians, fmt: PositFormat, group_size: int | None, **
         return torch.ldexp(decode(codes, fmt), exponent).to(candidates.dtype)
 
     quantized = gptq(torch.stack([w.detach() for w in weights]), torch.stack(list(hessians)), quantize_column, **options)
-    full = torch.stack([expand_exponents(scale.to(quantized.device), shape) for scale in scales])
-    codes = clamp_codes_below_one(encode(torch.ldexp(quantized.to(torch.float64), -full), fmt), fmt)
+    codes = [
+        # one weight at a time: the whole stack in float64 would not fit next to the model
+        clamp_codes_below_one(encode(torch.ldexp(w.to(torch.float64), -expand_exponents(s.to(w.device), shape)), fmt), fmt)
+        for w, s in zip(quantized, scales)
+    ]
     return [QuantizedWeight(codes[b], scales[b], fmt, group_size) for b in range(len(weights))]
 
 

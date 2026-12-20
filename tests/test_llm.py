@@ -335,6 +335,15 @@ def test_gptq_trades_weight_error_for_less_error_on_the_calibration_inputs():
     assert (quantized - weights).square().sum() > (rtn - weights).square().sum()  # paid for in weight error
 
 
+def test_gptq_leaves_its_inputs_alone():
+    torch.manual_seed(0)
+    weights = torch.randn(2, 16, 32)  # float32 on the caller's device: the tempting case to work in place
+    hessians = torch.eye(32).repeat(2, 1, 1) * 3
+    originals = weights.clone(), hessians.clone()
+    gptq(weights, hessians, posit_columns(weights, posit8_es1, 16))
+    assert torch.equal(weights, originals[0]) and torch.equal(hessians, originals[1])
+
+
 def test_gptq_rejects_mismatched_shapes():
     weights = torch.randn(4, 32, 48)
     with pytest.raises(ValueError, match="weights"):
