@@ -160,9 +160,10 @@ pt.bake(model, quantized)                     # write the rounded weights back i
 pt.save(model, "qwen.pnn", quantized=pt.stored_weights(quantized))
 ```
 
-GPTQ (Frantar et al., 2023) beats rounding each weight on its own. It rounds a
-matrix column by column and shifts each column's rounding error onto the
-columns after it, chosen to cancel on calibration data.
+GPTQ (Frantar et al., 2023) can do better than rounding each weight on its
+own. It rounds a matrix column by column and shifts each column's rounding
+error onto the columns after it, chosen to cancel on calibration data. Where
+that pays off is in the results below.
 
 ```python
 linears = pt.target_linears(model)            # every Linear but the output head
@@ -220,6 +221,26 @@ exponent bits buy dynamic range these weights do not use, and cost a fraction
 bit where it matters. Those two rows come from a second run whose bf16
 baseline measured 8.652: the same model differs by about 0.004 between runs,
 which is the noise floor of all these comparisons.
+
+With GPTQ, on the same model and test sets. Each number is perplexity above
+the bf16 baseline of its own run (the two runs measured bf16 at 8.656 and
+8.652):
+
+| weights | round-to-nearest | GPTQ |
+| --- | --- | --- |
+| posit8_es1, per channel | 8.688 (+0.032) | 8.667 (+0.014) |
+| posit8_es0, groups of 128 | 8.664 (+0.011) | 8.673 (+0.020) |
+| posit8_es1, groups of 128 | 8.668 (+0.012) | 8.665 (+0.012) |
+| posit8, groups of 128 | 8.698 (+0.045) | 8.669 (+0.016) |
+
+GPTQ earns the most where plain rounding is weakest. It pulls the standard
+`posit8` back from 0.5% above bf16 to 0.2%, and per-channel `posit8_es1` from
+0.37% to 0.17%. Where group scales already keep the loss near the noise floor
+it changes nothing, and for `posit8_es0` it is slightly worse; my guess is
+that the format cannot represent small weights and GPTQ moves error onto them.
+It pays for this with weight error, larger than round-to-nearest's in every
+row (2.07% against 1.74% for `posit8_es1` in groups of 128). ARC-Easy stays
+within noise throughout.
 
 ## Command line
 
