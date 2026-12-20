@@ -16,7 +16,7 @@ import torch
 from .evaluate import arc_easy, calibration_batches, perplexity, wikitext2
 from .format import PositFormat, parse_format
 from .llm import bake, collect_hessians, quantize_linears, target_linears
-from .nn.export import is_posit, read, save, stored_codes, tensor_bytes
+from .nn.export import WeightFile, is_posit, save, stored_codes
 from .nn.frozen import freeze_from_stored
 
 
@@ -234,10 +234,10 @@ def freeze_from_file(model, path, compute_dtype=None) -> int:
 
     Returns the stored bytes.  ``model`` must be the model the file was made from.
     """
-    header, payload = read(path)
+    weight_file = WeightFile(path)
     stored = {
-        record[0][: -len(".weight")]: stored_codes(record, tensor_bytes(record, payload))
-        for record in header["tensors"]
+        record[0][: -len(".weight")]: stored_codes(record, weight_file.blob(record))
+        for record in weight_file.header["tensors"]
         if is_posit(record) and len(record[1]) == 2
     }
     if not stored:

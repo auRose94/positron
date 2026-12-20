@@ -15,7 +15,7 @@ import torch
 
 from ..format import PositFormat
 from ..posit import decode, decode_parts
-from .export import collect, expand_exponents, header_bytes, header_size, is_posit, read, restore, stored_codes, tensor_bytes
+from .export import WeightFile, _entries, _length, _records_of, expand_exponents, header_size, is_posit, restore, stored_codes
 from .mlp import model_spec
 
 
@@ -215,32 +215,31 @@ def describe_model(model, include_error: bool = True, meta: dict | None = None) 
     With ``include_error`` the posit weights are compared with the float
     master weights the optimizer sees, giving the rounding error and SNR.
     """
-    state = dict(model.state_dict())
-    records, payload = collect(model)
     tensors = []
-    for record in records:
-        blob = tensor_bytes(record, payload)
-        if is_posit(record):
-            codes, fmt, exp = stored_codes(record, blob)
-            tensors.append(describe_codes(record[0], codes, fmt, exp, state[record[0]] if include_error else None, record[-1]))
+    entries = list(_entries(model, None))
+    for name, tensor, entry in entries:
+        if entry is None:
+            tensors.append(describe_raw(name, tensor))
         else:
-            tensors.append(describe_raw(record[0], restore(record, blob)))
-    header = header_size(records, model_spec(model), meta or {})
+            fmt, codes, exp = entry
+            tensors.append(describe_codes(name, codes, fmt, exp, tensor if include_error else None, _length(tensor, entry)))
+    header = header_size(_records_of(entries), model_spec(model), meta or {})
     return WeightReport(tensors, source=type(model).__name__, meta=meta or {}, header_bytes=header)
 
 
 def describe_file(path) -> WeightReport:
-    """Report on a weight file without needing the model's code."""
-    header, payload = read(path)
+    """Report on a weight file without needing the model's code.  Reads one tensor at a time."""
+    weight_file = WeightFile(path)
     tensors = []
-    for record in header["tensors"]:
-        blob = tensor_bytes(record, payload)
+    for record in weight_file.header["tensors"]:
+        blob = weight_file.blob(record)
         if is_posit(record):
             codes, fmt, exp = stored_codes(record, blob)
             tensors.append(describe_codes(record[0], codes, fmt, exp, stored_bytes=record[-1]))
         else:
             tensors.append(describe_raw(record[0], restore(record, blob)))
-    return WeightReport(tensors, source=str(path), meta=header.get("meta", {}), header_bytes=header_bytes(path))
+    meta = weight_file.header.get("meta", {})
+    return WeightReport(tensors, source=str(path), meta=meta, header_bytes=weight_file.header_bytes)
 
 
 def _regime_mix(counts: list[tuple[int, int]]) -> str:

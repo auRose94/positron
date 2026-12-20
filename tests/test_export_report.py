@@ -31,6 +31,44 @@ def test_pack_bits_layout():
     assert ex.pack_bits(torch.tensor([0b10110, 0b00111]), 5) == bytes([0b10110001, 0b11000000])
 
 
+def reference_pack(codes, nbits):
+    """Bit by bit in plain Python: the layout the vectorized packer has to reproduce."""
+    stream = "".join(format(int(code), f"0{nbits}b") for code in codes)
+    stream += "0" * (-len(stream) % 8)
+    return bytes(int(stream[at : at + 8], 2) for at in range(0, len(stream), 8))
+
+
+def test_pack_unpack_across_chunk_boundaries(monkeypatch):
+    monkeypatch.setattr(ex, "_CHUNK_TARGET", 64)  # real chunks hold about a million codes; the boundaries are what matter
+    generator = torch.Generator().manual_seed(1)
+    for nbits in (1, 3, 5, 8, 12, 16, 32):
+        for count in (0, 1, 63, 64, 65, 200, 1000):
+            codes = torch.randint(0, 1 << nbits, (count,), generator=generator)
+            packed = ex.pack_bits(codes, nbits)
+            assert packed == reference_pack(codes, nbits) and len(packed) == (count * nbits + 7) // 8
+            assert torch.equal(ex.unpack_bits(packed, count, nbits), codes)
+
+
+def test_weight_file_reads_tensors_on_demand(tmp_path):
+    torch.manual_seed(0)
+    model = pt.MLP(20, (64, 32), 3, config=pt.PositConfig(weight=posit8, activation=posit8), normalize=True)
+    model.fit_normalizer(torch.randn(16, 20))
+    path = tmp_path / "model.pnn"
+    pt.save(model, path)
+    assert not list(tmp_path.glob("*.partial"))  # the file appears under its own name only once complete
+
+    header, payload = pt.read(path)
+    weight_file = pt.WeightFile(path)
+    assert weight_file.header == header and weight_file.header_bytes == pt.header_bytes(path)
+    for record in header["tensors"]:
+        assert weight_file.blob(record) == ex.tensor_bytes(record, payload)
+    assert weight_file.payload() == payload
+
+    (tmp_path / "other.bin").write_bytes(b"nope")
+    with pytest.raises(ValueError, match="not a positron"):
+        pt.WeightFile(tmp_path / "other.bin")
+
+
 def test_scale_exponents_broadcast():
     assert ex.expand_exponents(torch.tensor([-3, -1, 2]), (3, 4)).shape == (3, 1)
     assert ex.expand_exponents(torch.tensor([5]), (3, 4)).shape == ()
