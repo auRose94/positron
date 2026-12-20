@@ -153,13 +153,19 @@ def stored_layers(quantized: dict) -> dict:
     return {name: (weight.codes, weight.format, weight.exponents) for name, weight in quantized.items()}
 
 
-def relative_error(quantized: dict, model) -> float:
-    """Frobenius norm of the weight change over that of the weights, over all quantized tensors."""
+def relative_error(quantized: dict, model, device=None) -> float:
+    """Frobenius norm of the weight change over that of the weights, over all quantized tensors.
+
+    ``device`` is where the codes are decoded and compared, the codes' own by
+    default.  For a model whose layers sit on the CPU (see
+    :func:`positron.layers_on_cpu`) that is float64 work for the processor over
+    every weight, minutes for a large model: pass its GPU.
+    """
     change = torch.zeros((), dtype=torch.float64)
     before = torch.zeros((), dtype=torch.float64)
     for name, weight in quantized.items():
-        original = model.get_submodule(name).weight.detach().to(torch.float64)
-        change += (weight.values.to(original.device) - original).square().sum().cpu()
+        original = model.get_submodule(name).weight.detach().to(device, torch.float64)
+        change += (weight.to(device).values - original).square().sum().cpu()
         before += original.square().sum().cpu()
     return (change / before).sqrt().item()
 
@@ -266,7 +272,7 @@ def benchmark(
             )
             row = {
                 "config": str(config),
-                "weight_error": relative_error(quantized, model),
+                "weight_error": relative_error(quantized, model, quantize_device),
                 "stored_bytes": sum(weight.stored_bytes for weight in quantized.values()),
             }
             if codes_only(config):

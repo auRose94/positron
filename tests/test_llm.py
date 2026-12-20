@@ -448,7 +448,8 @@ def test_quantize_linears_refuses_what_it_cannot_do():
         quantize_linears(model, posit8_es1, method="gptq")
 
 
-def test_relative_error_is_the_frobenius_ratio():
+@pytest.mark.parametrize("device", [None, *DEVICES])
+def test_relative_error_is_the_frobenius_ratio(device):
     model = tiny_lm()
     quantized = quantize_linears(model, posit8_es1, group_size=8)
     change = before = 0.0
@@ -456,7 +457,8 @@ def test_relative_error_is_the_frobenius_ratio():
         original = model.get_submodule(name).weight.detach().double()
         change += (q.values - original).square().sum().item()
         before += original.square().sum().item()
-    assert relative_error(quantized, model) == pytest.approx((change / before) ** 0.5, rel=1e-6)
+    assert relative_error(quantized, model, device) == pytest.approx((change / before) ** 0.5, rel=1e-6)
+    assert all(q.codes.device.type == "cpu" for q in quantized.values())  # wherever it was computed, the codes stay put
 
 
 def test_bake_writes_values_and_widens_only_a_too_narrow_dtype():
