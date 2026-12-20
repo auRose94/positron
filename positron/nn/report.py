@@ -113,16 +113,35 @@ def _jsonable(value):
     return value
 
 
+_STATS_CHUNK = 1 << 22  # values per slice when statistics are gathered
+
+
 def _stats(values: torch.Tensor) -> dict:
-    v = values.detach().to(torch.float64).reshape(-1)
-    if v.numel() == 0:
+    """Minimum, maximum, mean, standard deviation and zero fraction, gathered slice by slice in float64.
+
+    A language model's embedding table holds a billion values: as one float64
+    tensor that is more memory than its file is worth.
+    """
+    flat = values.detach().reshape(-1)
+    count = flat.numel()
+    if count == 0:
         return {"min": 0.0, "max": 0.0, "mean": 0.0, "std": 0.0, "zero_fraction": 0.0}
+    low, high, total, zeros = math.inf, -math.inf, 0.0, 0
+    for piece in flat.split(_STATS_CHUNK):
+        piece = piece.to(torch.float64)
+        low, high = min(low, piece.min().item()), max(high, piece.max().item())
+        total += piece.sum().item()
+        zeros += int((piece == 0).sum())
+    mean = total / count
+    deviation = 0.0
+    for piece in flat.split(_STATS_CHUNK):
+        deviation += (piece.to(torch.float64) - mean).square().sum().item()
     return {
-        "min": v.min().item(),
-        "max": v.max().item(),
-        "mean": v.mean().item(),
-        "std": v.std().item() if v.numel() > 1 else 0.0,
-        "zero_fraction": (v == 0).double().mean().item(),
+        "min": low,
+        "max": high,
+        "mean": mean,
+        "std": math.sqrt(deviation / (count - 1)) if count > 1 else 0.0,
+        "zero_fraction": zeros / count,
     }
 
 

@@ -209,6 +209,21 @@ def test_report_keeps_one_scale_exponent_per_group():
     assert report.scale_exp == [-3, -4]
 
 
+def test_statistics_are_gathered_slice_by_slice(monkeypatch):
+    """Statistics are accumulated in float64 over slices: a table of a billion values needs no copy of itself."""
+    monkeypatch.setattr(pt.nn.report, "_STATS_CHUNK", 1000)
+    torch.manual_seed(0)
+    values = torch.randn(2500)
+    info = pt.nn.report.describe_raw("t", values)
+    double = values.double()
+    assert info.count == 2500
+    assert (info.min, info.max) == (double.min().item(), double.max().item())
+    assert info.mean == pytest.approx(double.mean().item(), rel=1e-12)
+    assert info.std == pytest.approx(double.std().item(), rel=1e-12)  # the sample standard deviation, as before
+    assert info.zero_fraction == 0.0
+    assert pt.nn.report.describe_raw("empty", torch.zeros(0)).count == 0
+
+
 def test_no_posit_tensors_is_all_raw():
     model = pt.MLP(3, (4,), 2, config=pt.FLOAT)
     report = pt.describe_model(model)
