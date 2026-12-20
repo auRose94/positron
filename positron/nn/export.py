@@ -9,9 +9,9 @@ The header names every tensor and where its bytes sit in the payload::
     [name, shape, [n, es], scale_count, offset, length]   a posit tensor
     [name, shape, dtype, offset, length]                  any other tensor, stored raw
 
-A posit tensor's bytes are one int8 scale exponent per output channel followed
-by the bit-packed codes, ``n`` bits each, so a posit8 model takes a quarter of
-the float32 payload.  Everything else (normalization buffers, activation
+A posit tensor's bytes are its int8 scale exponents (one per group of inputs,
+or per output channel) followed by the bit-packed codes, ``n`` bits each, so
+a posit8 model takes a quarter of the float32 payload.  Everything else (normalization buffers, activation
 scales, tensors that are not quantized) is stored raw in its own dtype.
 """
 
@@ -28,6 +28,7 @@ from ..format import PositFormat
 from ..posit import decode
 from .convert import iter_posit_layers
 from .mlp import model_spec
+from .quantize import expand_exponents
 
 MAGIC = b"PSTN"
 VERSION = 1
@@ -66,14 +67,6 @@ def unpack_bits(data: bytes, count: int, nbits: int) -> torch.Tensor:
     return bits.reshape(count, nbits) @ (1 << torch.arange(nbits - 1, -1, -1))
 
 
-def expand_exponents(exp: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
-    """Reshape flattened scale exponents (one per output channel, or a single one) to broadcast over ``shape``."""
-    exp = torch.as_tensor(exp, dtype=torch.int64)
-    if exp.numel() == 1:
-        return exp.reshape(())
-    return exp.view(shape[0], *([1] * (len(shape) - 1)))
-
-
 def _numel(shape) -> int:
     out = 1
     for dim in shape:
@@ -103,9 +96,13 @@ def quantized_tensors(model: nn.Module) -> dict[str, tuple[PositFormat, torch.Te
     return out
 
 
-def collect(model: nn.Module) -> tuple[list[list], bytes]:
-    """Serialize ``model.state_dict()`` into header records and a payload."""
-    quantized = quantized_tensors(model)
+def collect(model: nn.Module, quantized: dict | None = None) -> tuple[list[list], bytes]:
+    """Serialize ``model.state_dict()`` into header records and a payload.
+
+    ``quantized`` maps tensor names to ``(format, codes, scale_exponents)``;
+    by default the posit layers of ``model`` supply their own.
+    """
+    quantized = quantized_tensors(model) if quantized is None else quantized
     payload = bytearray()
     records = []
     for name, tensor in model.state_dict().items():
@@ -143,10 +140,16 @@ def measure(model: nn.Module, meta: dict | None = None) -> tuple[int, int]:
     return header_size(records, model_spec(model), meta or {}), len(payload)
 
 
-def save(model: nn.Module, path, meta: dict | None = None) -> int:
-    """Write the model's weights as a posit file.  Returns the number of bytes written."""
-    records, payload = collect(model)
-    blob = _header_blob(records, model_spec(model), meta or {})
+def save(
+    model: nn.Module, path, meta: dict | None = None, *, quantized: dict | None = None, arch: dict | None = None
+) -> int:
+    """Write the model's weights as a posit file.  Returns the number of bytes written.
+
+    ``quantized`` overrides which tensors are stored as posits (see
+    :func:`collect`) and ``arch`` the architecture description in the header.
+    """
+    records, payload = collect(model, quantized)
+    blob = _header_blob(records, arch or model_spec(model), meta or {})
     data = MAGIC + _HEADER.pack(VERSION, len(blob)) + blob + payload
     Path(path).write_bytes(data)
     return len(data)

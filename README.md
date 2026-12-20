@@ -88,13 +88,16 @@ layer.load_state_dict(torch.load("float_checkpoint.pt"))
 | `activation` | posit format of the layer's inputs and outputs; `None` leaves them in float |
 | `gradient` | posit format of the gradients flowing back (straight-through either way) |
 | `per_channel` | one power-of-two weight scale per output channel instead of per tensor |
+| `group_size` | narrower still: one weight scale per this many inputs; it must divide the layer's input width |
 | `quantize_bias` | store the bias as posits too |
 | `overflow` | `saturate`, `nar` or `raise` |
 | `accumulator` | `float64` (matches the quire) or `float32` (faster, very slightly off) |
 
-Each output channel's weights are divided by a power of two before rounding, so
-they sit where posits keep the most fraction bits. To size a layer's *activation*
-scale from data, run a batch through it inside `pt.calibrating(model)`.
+Each output channel's weights (or each group of `group_size` inputs inside a
+channel) are divided by a power of two before rounding, so they sit where
+posits keep the most fraction bits. Finer scales are not free: a group costs a
+byte for its exponent, 0.8% more storage with groups of 128. To size a layer's
+*activation* scale from data, run a batch through it inside `pt.calibrating(model)`.
 
 ## Weight files
 
@@ -106,8 +109,9 @@ header, one record per tensor:
   [name, shape, dtype, offset, length]                  any other tensor, stored raw
 ```
 
-A posit tensor is one `int8` scale exponent per output channel followed by the
-bit-packed codes, `n` bits each. Everything that is not quantized (normalization
+A posit tensor is its `int8` scale exponents (one per group of inputs, or per
+output channel) followed by the bit-packed codes, `n` bits each. Everything
+that is not quantized (normalization
 buffers, activation scales) is stored raw, so the file is a complete model.
 `positron inspect net.pnn` prints the report without any model code.
 
@@ -124,11 +128,82 @@ i.e. which posit regimes the values landed in.
 | two moons, MLP 128-64 | float32 | 0.967 | 100% |
 | | posit16 | 0.968 | 51.8% |
 | | posit8 | 0.967 | 27.1% |
-| MNIST, MLP 128-64 | float32 (2 epochs) | 0.965 | 100% |
-| | posit8, fine-tuned | 0.973 | 25.2% |
+| MNIST, MLP 128-64, 4 epochs | float32 | 0.974 | 100% |
+| | posit8, last 2 epochs quantized | 0.972 | 25.2% |
+| | posit8_es1, last 2 epochs quantized | 0.973 | 25.2% |
+| | posit8_es1, groups of 16 | 0.972 | 26.7% |
 
 Two moons through 40 epochs of quantization-aware training; MNIST from
-`examples/mnist_qat.py`.
+`examples/mnist_qat.py`, two epochs in float32 then two with posit weights and
+activations. Converting after the float epochs costs nothing (0.964 from
+0.965), and the posit8 rows differ by less than the noise of 10,000 test
+images: on a network this small the choice of exponent bits and scale
+granularity does not show. On a language model it does, see below.
+
+## Quantizing a language model
+
+The `nn.Linear` weights of a Hugging Face model can be rounded to posits after
+the fact, with no retraining. Weights only: activations keep their float dtype.
+Each group of 128 input weights gets a power-of-two scale, stored as an `int8`
+exponent and chosen so the group's largest weight lands just under 1.
+
+```python
+import positron as pt
+
+quantized = pt.quantize_linears(model, pt.posit8_es1, group_size=128)  # round-to-nearest
+pt.bake(model, quantized)                     # write the rounded weights back into the model
+pt.save(model, "qwen.pnn", quantized=pt.stored_weights(quantized))
+```
+
+GPTQ (Frantar et al., 2023) beats rounding each weight on its own. It rounds a
+matrix column by column and shifts each column's rounding error onto the
+columns after it, chosen to cancel on calibration data.
+
+```python
+linears = pt.target_linears(model)            # every Linear but the output head
+text = pt.wikitext2("train")                  # or a directory filled by prepare-data
+batches = pt.calibration_batches(tokenizer, text, n_samples=128, seq_len=2048)
+hessians = pt.collect_hessians(model, linears, batches)
+quantized = pt.quantize_linears(model, pt.posit8_es1, group_size=128, method="gptq", hessians=hessians)
+```
+
+To run the result without the float weights, swap the linears for codes-only
+layers that decode on the fly: a byte per posit8 weight, computed in
+`bfloat16`, which holds every posit8 value exactly (`float32` for posit16).
+
+```python
+pt.freeze_from_file(model, "qwen.pnn")        # or pt.freeze_model(model, pt.posit8_es1, 128)
+```
+
+### Results
+
+Qwen2.5-1.5B-Instruct, every linear but the head, round-to-nearest, measured
+on one RTX 5060 Ti. Perplexity on the WikiText-2 test set (lower is better);
+zero-shot accuracy on ARC-Easy validation, 570 questions, where a difference
+under about two points is noise. `int8` is the usual alternative, a uniform
+8-bit grid with a float scale per group.
+
+| weights | perplexity | ARC-Easy acc | acc norm | weight error | size vs bf16 |
+| --- | --- | --- | --- | --- | --- |
+| bf16 | 8.656 | 0.768 | 0.747 | | 100% |
+| int8, per channel | 8.661 | 0.763 | 0.742 | 1.00% | 50.0% |
+| posit8_es1, per channel | 8.688 | 0.775 | 0.751 | 2.01% | 50.0% |
+| int8, groups of 256 | 8.653 | 0.774 | 0.749 | 0.76% | 50.4% |
+| posit8_es1, groups of 256 | 8.671 | 0.767 | 0.747 | 1.78% | 50.2% |
+| int8, groups of 128 | 8.652 | 0.774 | 0.747 | 0.69% | 50.8% |
+| posit8_es1, groups of 128 | 8.668 | 0.770 | 0.753 | 1.74% | 50.4% |
+| int8, groups of 64 | 8.653 | 0.774 | 0.744 | 0.62% | 51.6% |
+| posit8_es1, groups of 64 | 8.665 | 0.765 | 0.742 | 1.69% | 50.8% |
+
+At half the size, `posit8_es1` in groups of 128 lands within 0.15% of the bf16
+model's perplexity and 0.2% of the int8 grid at the same size. Weight error is
+the relative Frobenius norm of the change to the weights. It is 2.5 times
+larger for posits: next to a uniform grid under the same scales, posits are
+coarser on the large and the middle-sized weights of a group and finer on the
+very small ones. Perplexity does not follow that number. Group scales are what
+matters for posits: going from one scale per channel to groups of 256 removes
+most of the loss, and halving the group again buys about 0.03% each time for a
+slightly larger file. The int8 grid barely reacts to group size.
 
 ## Command line
 
@@ -136,7 +211,16 @@ Two moons through 40 epochs of quantization-aware training; MNIST from
 python -m positron demo                                   # the comparison above
 python -m positron train --data mnist --weight-format posit16_es1 --out net.pnn
 python -m positron inspect net.pnn [--json]
+
+python -m positron prepare-data data/eval                 # evaluation sets as files, for offline machines
+python -m positron llm --model Qwen/Qwen2.5-1.5B-Instruct --formats posit8_es1 --int-bits 8 --group-size 0,256,128,64
+python -m positron llm --model Qwen/Qwen2.5-1.5B-Instruct --methods gptq --export out/ --json report.json
 ```
+
+`llm` loads a model once, measures it as it is, then quantizes and measures it
+again for every combination of the lists given, restoring the weights between
+runs. `--offload` streams the decoder layers from the CPU through the GPU one
+at a time, slow but enough for a model larger than the card.
 
 ## What is exact and what is not
 
@@ -152,12 +236,23 @@ python -m positron inspect net.pnn [--json]
 * Master weights must hold posit values exactly for that to work: float32 is
   fine up to `n - 2 - es <= 24` significant bits; use float64 parameters beyond
   (the layers warn).
+* A quantized language model stores codes and scale exponents, and `bake`
+  writes back exactly the values those decode to. `bfloat16` holds every
+  posit8 value, so a bf16 model computes with the stored weights unchanged.
+  Where the dtype cannot hold them (posit16, and the int8 grid), the model is
+  widened to float32 for the measurement rather than rounding twice.
+* GPTQ keeps the scales it started from, and `freeze_from_file` builds its
+  layers from the stored codes instead of rounding the values again.
 
 ## Limitations
 
 * This is software emulation for research. It is not a fast posit runtime.
 * `nn.Linear` and `nn.Conv2d` are quantized; batch norm and other layers are
-  stored as they are, not folded.
+  stored as they are, not folded. A `group_size` has to divide the layer's
+  input width.
+* Language-model quantization is weights only: activations, biases and the
+  output head stay in float, and inference accumulates in the model's dtype,
+  not in a quire.
 * The tests are CPU-first; GPU parity is tested when CUDA is available.
 
 ## Development

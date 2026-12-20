@@ -7,11 +7,14 @@ Weights are divided by a power-of-two scale before rounding and multiplied
 back afterwards, so every value a layer multiplies by is an exact dyadic
 ``scale * posit``.  The scale itself is exact, but it is *not* free: posits
 taper, so a value pushed into a neighbouring regime by the scale has fewer
-fraction bits to land on.  The scale exists to place each channel's weights
-where posits have the most fraction bits, not to preserve them unchanged.
+fraction bits to land on.  The scale exists to place each channel's (or each
+group's) weights where posits have the most fraction bits, not to preserve
+them unchanged.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -31,11 +34,33 @@ def pow2_exponent(a: torch.Tensor) -> torch.Tensor:
     return torch.frexp(a.to(torch.float64))[1].to(torch.int64)
 
 
+def holds_exactly(dtype: torch.dtype, fmt: PositFormat) -> bool:
+    """Whether a float dtype can represent every value of a posit format."""
+    return fmt.n - 2 - fmt.es <= _MANTISSA_BITS.get(dtype, 0)
+
+
 def output_dtype(x: torch.Tensor, fmt: PositFormat) -> torch.dtype:
     """``x.dtype`` if every posit value fits in it exactly, else float64."""
-    if x.dtype in _MANTISSA_BITS and fmt.n - 2 - fmt.es <= _MANTISSA_BITS[x.dtype]:
-        return x.dtype
-    return torch.float64
+    return x.dtype if holds_exactly(x.dtype, fmt) else torch.float64
+
+
+def expand_exponents(exp: torch.Tensor, shape) -> torch.Tensor:
+    """Broadcast flattened scale exponents over ``shape``.
+
+    A single exponent scales the whole tensor, one per output channel covers
+    ``shape[0]``, and any other count splits the input dimension of a 2-D
+    weight into equal groups of ``shape[1] * shape[0] // len(exp)`` inputs.
+    """
+    exp = torch.as_tensor(exp, dtype=torch.int64)
+    shape = tuple(shape)
+    if exp.numel() == 1:
+        return exp.reshape(())
+    if exp.numel() == shape[0]:
+        return exp.view(shape[0], *([1] * (len(shape) - 1)))
+    groups = exp.numel() // shape[0]
+    if len(shape) == 2 and exp.numel() == shape[0] * groups and shape[1] % groups == 0:
+        return exp.view(shape[0], groups, 1).expand(shape[0], groups, shape[1] // groups).reshape(shape)
+    raise ValueError(f"{exp.numel()} scale exponents do not fit a tensor of shape {shape}")
 
 
 class _RoundToPosit(torch.autograd.Function):
@@ -63,9 +88,19 @@ def quantize(
 
 
 def weight_exponents(w: torch.Tensor, cfg: PositConfig) -> torch.Tensor:
-    """Power-of-two scale exponents of a weight tensor: one per output channel, or one overall."""
+    """Power-of-two scale exponents of a weight tensor.
+
+    One per group of ``cfg.group_size`` inputs, or (by default) one per output
+    channel, or one for the whole tensor.
+    """
     with torch.no_grad():
         magnitude = w.detach().abs()
+        if cfg.group_size is not None:
+            if magnitude.dim() != 2 or magnitude.shape[1] % cfg.group_size:
+                raise ValueError(
+                    f"group_size={cfg.group_size} needs a 2-D weight whose width is a multiple of it, got {tuple(magnitude.shape)}"
+                )
+            return pow2_exponent(magnitude.unflatten(1, (-1, cfg.group_size)).amax(-1))
         if cfg.per_channel and magnitude.dim() > 1:
             magnitude = magnitude.amax(dim=tuple(range(1, magnitude.dim())), keepdim=True)
         else:
@@ -93,9 +128,9 @@ def below_one_code(fmt: PositFormat) -> int | None:
 def clamp_below_one(posit: torch.Tensor, fmt: PositFormat) -> torch.Tensor:
     """Replace values that rounded to exactly 1 with the largest posit below it.
 
-    A channel's scale divides its largest weight into [0.5, 1), so only that
-    one weight can round up to 1.  Left alone it would move the scale by a
-    factor of two the next time the scale is computed, and posits taper, so
+    A group's scale divides its largest weight into [0.5, 1), so only that one
+    weight can round up to 1.  Left alone it would move the scale by a factor
+    of two the next time the scale is computed, and posits taper, so
     re-rounding every weight under the new scale is not a no-op.  Clamping
     keeps the scale a fixed point: quantizing an already quantized layer
     changes nothing, which is what lets a saved file load back exactly.
@@ -104,10 +139,8 @@ def clamp_below_one(posit: torch.Tensor, fmt: PositFormat) -> torch.Tensor:
     if code is None:
         return posit
     largest = decode(torch.tensor([code], device=posit.device), fmt).to(posit.dtype)
-    at_one = posit >= 1.0
-    at_minus_one = posit <= -1.0
-    posit = torch.where(at_one, largest, posit)
-    return torch.where(at_minus_one, -largest, posit)
+    posit = torch.where(posit >= 1.0, largest, posit)
+    return torch.where(posit <= -1.0, -largest, posit)
 
 
 def clamp_codes_below_one(codes: torch.Tensor, fmt: PositFormat) -> torch.Tensor:
@@ -117,12 +150,58 @@ def clamp_codes_below_one(codes: torch.Tensor, fmt: PositFormat) -> torch.Tensor
         return codes
     one = int(encode(torch.ones(1, dtype=torch.float64), fmt).item())
     codes = torch.where(codes == one, torch.tensor(code, dtype=codes.dtype, device=codes.device), codes)
-    return torch.where(codes == (1 << fmt.n) - one, torch.tensor((1 << fmt.n) - code, dtype=codes.dtype, device=codes.device), codes)
+    return torch.where(
+        codes == (1 << fmt.n) - one, torch.tensor((1 << fmt.n) - code, dtype=codes.dtype, device=codes.device), codes
+    )
+
+
+def scaled_codes(w: torch.Tensor, exponents: torch.Tensor, fmt: PositFormat) -> torch.Tensor:
+    """Codes of ``w / 2**exponents``, with each group's largest value kept below 1."""
+    normalized = torch.ldexp(w.detach().to(torch.float64), -expand_exponents(exponents, tuple(w.shape)))
+    return clamp_codes_below_one(encode(normalized, fmt), fmt)
+
+
+@dataclass(frozen=True)
+class QuantizedWeight:
+    """A weight rounded to posits under power-of-two scales, kept as codes.
+
+    Only the codes and scale exponents are held, a byte per posit8 weight;
+    the effective weights are decoded when asked for.
+    """
+
+    codes: torch.Tensor
+    exponents: torch.Tensor
+    format: PositFormat
+    group_size: int | None
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self.codes.shape)
+
+    @property
+    def values(self) -> torch.Tensor:
+        """The effective weights, float64, wherever the codes are."""
+        return torch.ldexp(decode(self.codes, self.format), expand_exponents(self.exponents, self.shape))
+
+    @property
+    def stored_bytes(self) -> int:
+        """Codes plus one int8 exponent per group."""
+        return (self.codes.numel() * self.format.n + 7) // 8 + self.exponents.numel()
+
+    def to(self, device) -> "QuantizedWeight":
+        return replace(self, codes=self.codes.to(device), exponents=self.exponents.to(device))
+
+
+@torch.no_grad()
+def quantize_weight_tensor(w: torch.Tensor, fmt: PositFormat, group_size: int | None = None) -> QuantizedWeight:
+    """Round-to-nearest: each weight to the nearest posit after its group's power-of-two scale."""
+    exponents = weight_exponents(w, PositConfig(weight=fmt, activation=None, group_size=group_size))
+    return QuantizedWeight(scaled_codes(w, exponents, fmt), exponents, fmt, group_size)
 
 
 def quantize_weight(w: torch.Tensor, cfg: PositConfig) -> torch.Tensor:
-    """Effective weight: each channel's nearest posits, unscaled.  Differentiable (STE)."""
-    exp = weight_exponents(w, cfg).expand(w.shape)
+    """Effective weight: each group's nearest posits, unscaled.  Differentiable (STE)."""
+    exp = expand_exponents(weight_exponents(w, cfg), tuple(w.shape))
     posit = _RoundToPosit.apply(torch.ldexp(w, -exp), cfg.weight, cfg.gradient, cfg.overflow, None)
     return torch.ldexp(clamp_below_one(posit, cfg.weight), exp)
 

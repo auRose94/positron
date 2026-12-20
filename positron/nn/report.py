@@ -165,7 +165,7 @@ def describe_codes(
     master: torch.Tensor | None = None,
     stored_bytes: int | None = None,
 ) -> TensorInfo:
-    """Describe a tensor stored as posit codes scaled by ``2 ** scale_exp`` per output channel.
+    """Describe a tensor stored as posit codes under the scale exponents ``scale_exp`` (one per group).
 
     ``stored_bytes`` overrides the codes' own size, for a file that also holds the scales.
     """

@@ -9,3 +9,4 @@ data/
 .venv/
 models/
 *.log
+runs/

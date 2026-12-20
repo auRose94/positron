@@ -17,17 +17,18 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..format import PositFormat
-from ..posit import decode, encode
+from ..posit import decode
 from .config import PositConfig
 from .quantize import (
     _MANTISSA_BITS,
     bias_exponent,
-    clamp_codes_below_one,
+    expand_exponents,
     pow2_exponent,
     quantize,
     quantize_activation,
     quantize_bias,
     quantize_weight,
+    scaled_codes,
     weight_exponents,
 )
 
@@ -84,19 +85,17 @@ class _PositLayer(nn.Module):
 
         Exactly what ``forward`` multiplies by, so saving a layer stores its real weights.
         """
-        exp = self.weight_exponents()
-        normalized = torch.ldexp(self.weight.detach(), -exp.expand(self.weight.shape))
-        return clamp_codes_below_one(encode(normalized, self.posit.weight), self.posit.weight)
+        return scaled_codes(self.weight, self.weight_exponents(), self.posit.weight)
 
     def bias_codes(self) -> torch.Tensor:
-        exp = self.bias_exponent()
-        normalized = torch.ldexp(self.bias.detach(), -exp)
-        return clamp_codes_below_one(encode(normalized, self.posit.weight), self.posit.weight)
+        return scaled_codes(self.bias, self.bias_exponent(), self.posit.weight)
 
     def effective_weight(self) -> torch.Tensor:
-        """The exact values the layer multiplies by: stored posits times each channel's scale."""
+        """The exact values the layer multiplies by: stored posits times each group's scale."""
         with torch.no_grad():
-            return torch.ldexp(decode(self.weight_codes(), self.posit.weight), self.weight_exponents())
+            codes = self.weight_codes()
+            exp = expand_exponents(self.weight_exponents(), tuple(codes.shape))
+            return torch.ldexp(decode(codes, self.posit.weight), exp)
 
     def effective_bias(self) -> torch.Tensor:
         with torch.no_grad():
