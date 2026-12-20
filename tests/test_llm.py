@@ -35,9 +35,9 @@ from positron.llm import (
     target_linears,
     uniform_quantize_weight,
 )
-from positron.nn.frozen import PositWeightLinear, freeze_from_stored, freeze_model
+from positron.nn.frozen import PositWeightLinear, freeze_from_stored, freeze_model, set_submodule
 from positron.nn.quantize import clamp_codes_below_one, expand_exponents, quantize_weight_tensor, scaled_codes
-from positron.offload import decoder_layers, layers_on_cpu
+from positron.offload import _available_bytes, available_memory_floor, decoder_layers, layers_on_cpu
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -503,6 +503,20 @@ def test_freeze_model_swaps_every_linear_but_the_head():
     assert torch.allclose(model(ids).logits, baked(ids).logits)
 
 
+def test_freezing_puts_the_originals_back_untouched():
+    model = tiny_lm()
+    ids = torch.randint(0, 32, (2, 9))
+    expected = model(ids).logits
+    quantized = quantize_linears(model, posit8_es1, group_size=8)
+    aside = {}
+    freeze_from_stored(model, {name: (q.codes, q.format, q.exponents) for name, q in quantized.items()}, aside=aside)
+    frozen = model(ids).logits
+    assert set(aside) == set(quantized) and not torch.equal(frozen, expected)
+    for name, module in aside.items():
+        set_submodule(model, name, module)
+    assert torch.equal(model(ids).logits, expected)
+
+
 def test_frozen_layers_hold_exactly_what_a_file_stores(tmp_path):
     model = tiny_lm()
     hessians = collect_hessians(model, target_linears(model), calibration(Words(corpus(0, 40))))
@@ -538,9 +552,11 @@ def test_layers_on_cpu_streams_the_decoder_blocks(device):
         assert layers is model.blocks and decoder_layers(model) is model.blocks
         assert all(parameter.device.type == "cpu" for parameter in layers.parameters())
         assert model.embed.weight.device.type == torch.device(device).type  # everything else sits on the device
+        before = [parameter.data_ptr() for parameter in layers.parameters()]
         out = model(ids.to(device)).logits
         assert out.device.type == torch.device(device).type
         assert all(parameter.device.type == "cpu" for parameter in layers.parameters())  # streamed back after the pass
+        assert [parameter.data_ptr() for parameter in layers.parameters()] == before  # as the same tensors, not fresh copies
         assert torch.allclose(out.cpu(), expected, atol=1e-5)
     assert all(parameter.device.type == "cpu" for parameter in model.blocks.parameters())
 
@@ -555,6 +571,15 @@ def test_layers_on_cpu_streams_codes_only_layers(device):
         out = model(ids.to(device)).logits
         assert all(buffer.device.type == "cpu" for layer in layers for buffer in layer.buffers())  # streamed back
     assert torch.allclose(out.cpu(), expected, atol=1e-4)
+
+
+def test_memory_floor_reads_linux_and_is_silent_when_off():
+    available = _available_bytes()
+    assert available is None or available > 0
+    with available_memory_floor(0):  # off
+        pass
+    with available_memory_floor(1e-12):  # a floor no system can fall under
+        pass
 
 
 def test_decoder_layers_is_the_heaviest_module_list():
@@ -585,9 +610,12 @@ def test_parse_configs_crosses_group_sizes_formats_and_methods():
 def test_llm_command_options():
     from positron.cli import _benchmark_options, build_parser
 
-    args = build_parser().parse_args(["llm", "--model", "Qwen/Qwen3.5-9B", "--offload", "--skip", "lm_head,visual"])
+    args = build_parser().parse_args(
+        ["llm", "--model", "Qwen/Qwen3.5-9B", "--offload", "--skip", "lm_head,visual", "--frozen", "--memory-floor", "0"]
+    )
     options = _benchmark_options(args)
     assert args.offload and options["skip"] == ("lm_head", "visual") and options["arc_batch_size"] == 16
+    assert options["frozen"] and options["memory_floor"] == 0 and options["scratch_dir"] == "positron-scratch"
     assert _benchmark_options(build_parser().parse_args(["llm", "--model", "x"]))["skip"] == ("lm_head",)
     args = build_parser().parse_args(["llm", "--model", "x", "--arc-limit", "0", "--arc-batch-size", "64"])
     options = _benchmark_options(args)
@@ -611,7 +639,25 @@ def test_original_weights_restore_from_a_checkpoint_or_from_copies(tmp_path):
             assert torch.equal(model.get_submodule(name).weight, saved[name + ".weight"])
 
 
-def test_benchmark_measures_restores_and_exports(tmp_path):
+def test_original_weights_fall_back_to_disk(tmp_path):
+    model = tiny_lm()
+    saved = deepcopy(model.state_dict())
+    scratch = tmp_path / "scratch"
+    checkpoint = tmp_path / "no-checkpoint-here"
+    originals = OriginalWeights(model, target_linears(model), checkpoint, scratch_dir=scratch)
+    assert not originals.copies and set(originals.scratch) == set(target_linears(model))
+    with torch.no_grad():
+        for name in target_linears(model):
+            model.get_submodule(name).weight.add_(1.0)
+    originals.restore(model)
+    for name in target_linears(model):
+        assert torch.equal(model.get_submodule(name).weight, saved[name + ".weight"])
+    originals.release()
+    assert list(scratch.iterdir()) == []  # the scratch file is removed once it is done with
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_benchmark_measures_restores_and_exports(tmp_path, frozen):
     model, words = lm_with_data(tmp_path)
     before = deepcopy(model.state_dict())
     configs = [
@@ -630,6 +676,8 @@ def test_benchmark_measures_restores_and_exports(tmp_path):
         arc_split="validation",
         eval_chars=1500,
         export_dir=tmp_path / "out",
+        frozen=frozen,
+        scratch_dir=tmp_path / "scratch",
         log=lambda *_: None,
     )
     assert report["model"] is None
@@ -645,6 +693,7 @@ def test_benchmark_measures_restores_and_exports(tmp_path):
         assert any(isinstance(record[2], list) for record in header["tensors"])  # codes, not floats
     for name, tensor in model.state_dict().items():  # measured, then put back exactly
         assert torch.equal(tensor, before[name]) and tensor.dtype == torch.float32
+    assert not list((tmp_path / "scratch").glob("*.pt"))
     table = format_report(report)
     assert "baseline" in table and all(row["config"] in table for row in report["rows"])
 

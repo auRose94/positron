@@ -89,12 +89,16 @@ def set_submodule(model: nn.Module, name: str, replacement: nn.Module) -> None:
 
 
 @torch.no_grad()
-def freeze_from_stored(model: nn.Module, stored: dict, compute_dtype: torch.dtype | None = None) -> int:
+def freeze_from_stored(
+    model: nn.Module, stored: dict, compute_dtype: torch.dtype | None = None, aside: dict | None = None
+) -> int:
     """Replace the linears named in ``stored`` by codes-only layers holding exactly those codes.
 
     ``stored`` maps a module name to ``(codes, format, scale_exponents)``, the
     way a weight file keeps them (see :func:`positron.nn.stored_codes`), so
-    nothing is rounded again.  Returns the stored bytes.
+    nothing is rounded again.  Returns the stored bytes.  ``aside``, a dict,
+    receives the linears that were replaced with their weights untouched, to
+    be put back with :func:`positron.nn.set_submodule`.
     """
     total = 0
     for name, module in list(model.named_modules()):
@@ -104,6 +108,8 @@ def freeze_from_stored(model: nn.Module, stored: dict, compute_dtype: torch.dtyp
         dtype = compute_dtype or default_compute_dtype(module.weight.dtype, fmt)
         frozen = PositWeightLinear(codes, exponents, fmt, getattr(module, "bias", None), dtype)
         set_submodule(model, name, frozen)
+        if aside is not None:
+            aside[name] = module
         total += frozen.stored_bytes
     return total
 

@@ -15,7 +15,7 @@ Quick tour::
 """
 
 from . import data, evaluate, llm, reference
-from .bench import QuantConfig, benchmark, default_configs, format_report, freeze_from_file, stored_weights
+from .bench import QuantConfig, benchmark, default_configs, format_report, freeze_from_file, stored_layers, stored_weights
 from .format import (
     PositFormat,
     parse_format,
@@ -68,7 +68,7 @@ from .nn import (
     save,
     unpack_bits,
 )
-from .offload import decoder_layers, layers_on_cpu
+from .offload import available_memory_floor, decoder_layers, layers_on_cpu
 from .posit import decode, decode_parts, encode, regime
 from .quire import quire_capacity, quire_dot, quire_matmul, round_fraction
 
@@ -90,6 +90,7 @@ __all__ = [
     "__version__",
     "accuracy",
     "arc_easy",
+    "available_memory_floor",
     "bake",
     "benchmark",
     "build_model",
@@ -140,6 +141,7 @@ __all__ = [
     "regime",
     "round_fraction",
     "save",
+    "stored_layers",
     "stored_weights",
     "target_linears",
     "unpack_bits",

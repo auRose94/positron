@@ -7,7 +7,10 @@ quantizes its linears, measures again, and restores the original weights.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
+import inspect
 import json
+import os
 from pathlib import Path
 import re
 
@@ -17,7 +20,9 @@ from .evaluate import arc_easy, calibration_batches, perplexity, wikitext2
 from .format import PositFormat, parse_format
 from .llm import bake, collect_hessians, quantize_linears, target_linears
 from .nn.export import WeightFile, is_posit, save, stored_codes
-from .nn.frozen import freeze_from_stored
+from .nn.frozen import freeze_from_stored, set_submodule
+from .nn.quantize import holds_exactly
+from .offload import available_memory_floor
 
 
 @dataclass
@@ -67,28 +72,43 @@ def _slug(text: str) -> str:
 
 
 class OriginalWeights:
-    """The original weights of some linears, kept for restoring between configurations.
+    """The original linears of a model, kept for restoring between configurations.
 
-    Given a ``safetensors`` checkpoint directory the weights are read back from
-    its files, which costs no memory, so even a large model fits; without one
-    they are copied.
+    Weights that a ``safetensors`` checkpoint has are read back from its files,
+    which costs no memory.  For the rest, ``scratch_dir`` has them written to
+    disk, one file each; without it they are copied in memory.  A linear put aside whole (by
+    ``freeze_from_stored(..., aside=originals.aside)``) comes back with its
+    weights untouched, whatever happened to the model meanwhile.
     """
 
-    def __init__(self, model, names, checkpoint=None):
+    def __init__(self, model, names, checkpoint=None, scratch_dir=None):
         self.copies: dict[str, torch.Tensor] = {}
+        self.scratch: dict[str, Path] = {}  # name -> the file holding its weight
         self.files: dict[str, tuple[Path, str]] = {}
+        self.aside: dict[str, torch.nn.Module] = {}
         for name in names:
             location = _locate(checkpoint, name + ".weight") if checkpoint else None
-            if location is None:
+            if location is not None:
+                self.files[name] = location
+            elif scratch_dir is None:
                 self.copies[name] = model.get_submodule(name).weight.detach().to("cpu", copy=True)
             else:
-                self.files[name] = location
+                Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+                path = Path(scratch_dir) / f"{os.getpid()}-{name.replace('.', '_')}.pt"
+                torch.save(model.get_submodule(name).weight.detach().cpu(), path)
+                self.scratch[name] = path
 
     @torch.no_grad()
     def restore(self, model) -> None:
+        for name, module in self.aside.items():
+            set_submodule(model, name, module)
+        self.aside.clear()
         for name, tensor in self.copies.items():
             parameter = model.get_submodule(name).weight
             parameter.copy_(tensor.to(parameter.device, parameter.dtype))
+        for name, path in self.scratch.items():
+            parameter = model.get_submodule(name).weight
+            parameter.copy_(torch.load(path, map_location="cpu").to(parameter.device, parameter.dtype))
         if not self.files:
             return
         from safetensors import safe_open
@@ -99,6 +119,12 @@ class OriginalWeights:
                 handles[path] = safe_open(path, framework="pt", device="cpu")
             parameter = model.get_submodule(name).weight
             parameter.copy_(handles[path].get_tensor(key).to(parameter.device, parameter.dtype))
+
+    def release(self) -> None:
+        """Throw away the scratch files, if there are any."""
+        for path in self.scratch.values():
+            path.unlink(missing_ok=True)
+        self.scratch.clear()
 
 
 def _locate(checkpoint, key: str) -> tuple[Path, str] | None:
@@ -122,6 +148,11 @@ def stored_weights(quantized: dict) -> dict:
     return {f"{name}.weight": (weight.format, weight.codes, weight.exponents) for name, weight in quantized.items()}
 
 
+def stored_layers(quantized: dict) -> dict:
+    """``quantized`` in the form :func:`positron.freeze_from_stored` takes: module names to ``(codes, format, exponents)``."""
+    return {name: (weight.codes, weight.format, weight.exponents) for name, weight in quantized.items()}
+
+
 def relative_error(quantized: dict, model) -> float:
     """Frobenius norm of the weight change over that of the weights, over all quantized tensors."""
     change = torch.zeros((), dtype=torch.float64)
@@ -133,6 +164,19 @@ def relative_error(quantized: dict, model) -> float:
     return (change / before).sqrt().item()
 
 
+def _within_memory_floor(function):
+    """Run ``function`` under :func:`positron.available_memory_floor`, from its ``memory_floor`` setting."""
+    memory_floor = inspect.signature(function).parameters["memory_floor"].default
+
+    @functools.wraps(function)
+    def guarded(*args, **kwargs):
+        with available_memory_floor(kwargs.get("memory_floor", memory_floor)):
+            return function(*args, **kwargs)
+
+    return guarded
+
+
+@_within_memory_floor
 def benchmark(
     model,
     tokenizer,
@@ -149,84 +193,109 @@ def benchmark(
     eval_chars: int | None = None,
     export_dir=None,
     skip: tuple[str, ...] = ("lm_head",),
+    frozen: bool = False,
+    scratch_dir=None,
+    memory_floor: float = 1.5,
     log=print,
     gptq_options: dict | None = None,
     quantize_device=None,
 ) -> dict:
     """Measure ``model`` as it is and under each configuration.  The original weights are restored at the end.
 
+    By default the quantized weights are written into the float model (``bake``)
+    and the originals restored afterwards: from ``source``, a checkpoint
+    directory, which costs no memory; failing that from ``scratch_dir`` on
+    disk; failing that from copies in memory.  With ``frozen``, a posit
+    configuration the model's dtype holds exactly is measured through
+    codes-only layers instead, the float linears put aside untouched: no copy
+    of the originals, and half the bytes to stream for a model kept on the CPU.
+
     ``eval_chars`` truncates the test text for a quick look; the numbers are
     then not comparable to published ones.  ``quantize_device`` is where the
     rounding runs, for a model kept on the CPU (see :func:`positron.layers_on_cpu`).
+    ``memory_floor`` (in GB) ends the run if the system's available memory
+    drops below it; ``0`` disables that.
     """
     model.eval()
     targets = target_linears(model, skip)
-    originals = OriginalWeights(model, targets, source)
     model_dtype = next(parameter.dtype for parameter in model.parameters())
-    test_text = wikitext2("test", data_dir)
-    if eval_chars:
-        test_text = test_text[:eval_chars]
 
-    def measure() -> dict:
-        scores = {"perplexity": perplexity(model, tokenizer, test_text, batch_size=batch_size)}
-        if arc_split:
-            scores.update(arc_easy(model, tokenizer, arc_split, arc_limit, batch_size=arc_batch_size, data_dir=data_dir))
-        return scores
+    def codes_only(config: QuantConfig) -> bool:
+        return frozen and config.format is not None and holds_exactly(model_dtype, config.format)
 
-    weights = sum(module.weight.numel() for module in targets.values())
-    log(f"{len(targets)} linear layers, {weights} weights to quantize")
-    report = {"model": None if source is None else str(source), "baseline": measure(), "rows": []}
-    log(f"baseline: perplexity {report['baseline']['perplexity']:.4f}")
+    keep = [] if all(codes_only(config) for config in configs) else list(targets)  # only written-in weights need restoring
+    originals = OriginalWeights(model, keep, source, scratch_dir)
+    try:
+        test_text = wikitext2("test", data_dir)
+        if eval_chars:
+            test_text = test_text[:eval_chars]
 
-    hessians = None
-    if any(config.method == "gptq" for config in configs):
-        if calibration < 1:
-            raise ValueError("gptq needs calibration samples")
-        batches = calibration_batches(tokenizer, wikitext2("train", data_dir), calibration, seq_len, batch_size)
-        log(f"collecting calibration Hessians from {calibration} sequences of {seq_len} tokens")
-        hessians = collect_hessians(model, targets, batches)
+        def measure() -> dict:
+            scores = {"perplexity": perplexity(model, tokenizer, test_text, batch_size=batch_size)}
+            if arc_split:
+                scores.update(arc_easy(model, tokenizer, arc_split, arc_limit, batch_size=arc_batch_size, data_dir=data_dir))
+            return scores
 
-    original_bytes = sum(module.weight.numel() * module.weight.element_size() for module in targets.values())
-    if export_dir is not None:
-        Path(export_dir).mkdir(parents=True, exist_ok=True)
-    for config in configs:
-        quantized = quantize_linears(
-            model,
-            config.format,
-            bits=config.bits,
-            group_size=config.group_size,
-            method=config.method,
-            hessians=hessians,
-            skip=skip,
-            device=quantize_device,
-            **(gptq_options or {}),
-        )
-        row = {
-            "config": str(config),
-            "weight_error": relative_error(quantized, model),
-            "stored_bytes": sum(weight.stored_bytes for weight in quantized.values()),
-        }
-        bake(model, quantized)
-        log(f"{config}: quantized, measuring")
-        row.update(measure())
-        if export_dir is not None and config.format is not None:
-            path = Path(export_dir) / f"{_slug(str(config))}.pnn"
-            row["file_bytes"] = save(
+        weights = sum(module.weight.numel() for module in targets.values())
+        log(f"{len(targets)} linear layers, {weights} weights to quantize")
+        report = {"model": None if source is None else str(source), "baseline": measure(), "rows": []}
+        log(f"baseline: perplexity {report['baseline']['perplexity']:.4f}")
+
+        hessians = None
+        if any(config.method == "gptq" for config in configs):
+            if calibration < 1:
+                raise ValueError("gptq needs calibration samples")
+            batches = calibration_batches(tokenizer, wikitext2("train", data_dir), calibration, seq_len, batch_size)
+            log(f"collecting calibration Hessians from {calibration} sequences of {seq_len} tokens")
+            hessians = collect_hessians(model, targets, batches)
+
+        original_bytes = sum(module.weight.numel() * module.weight.element_size() for module in targets.values())
+        if export_dir is not None:
+            Path(export_dir).mkdir(parents=True, exist_ok=True)
+        for config in configs:
+            quantized = quantize_linears(
                 model,
-                path,
-                {"configuration": str(config), "source": str(source), "perplexity": row["perplexity"]},
-                quantized=stored_weights(quantized),
-                arch={"type": "huggingface", "class": type(model).__name__, "source": str(source)},
+                config.format,
+                bits=config.bits,
+                group_size=config.group_size,
+                method=config.method,
+                hessians=hessians,
+                skip=skip,
+                device=quantize_device,
+                **(gptq_options or {}),
             )
-            row["file"] = str(path)
-        originals.restore(model)
-        model.to(model_dtype)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        row["size_vs_original"] = row["stored_bytes"] / original_bytes
-        report["rows"].append(row)
-        log(_row(row))
-    return report
+            row = {
+                "config": str(config),
+                "weight_error": relative_error(quantized, model),
+                "stored_bytes": sum(weight.stored_bytes for weight in quantized.values()),
+            }
+            if codes_only(config):
+                freeze_from_stored(model, stored_layers(quantized), compute_dtype=model_dtype, aside=originals.aside)
+                log(f"{config}: quantized, measuring as codes-only layers")
+            else:
+                bake(model, quantized)
+                log(f"{config}: quantized, measuring")
+            row.update(measure())
+            originals.restore(model)
+            model.to(model_dtype)
+            if export_dir is not None and config.format is not None:  # the float linears are back, so the file can name them
+                path = Path(export_dir) / f"{_slug(str(config))}.pnn"
+                row["file_bytes"] = save(
+                    model,
+                    path,
+                    {"configuration": str(config), "source": str(source), "perplexity": row["perplexity"]},
+                    quantized=stored_weights(quantized),
+                    arch={"type": "huggingface", "class": type(model).__name__, "source": str(source)},
+                )
+                row["file"] = str(path)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            row["size_vs_original"] = row["stored_bytes"] / original_bytes
+            report["rows"].append(row)
+            log(_row(row))
+        return report
+    finally:
+        originals.release()
 
 
 def freeze_from_file(model, path, compute_dtype=None) -> int:
@@ -271,5 +340,6 @@ __all__ = [
     "freeze_from_file",
     "parse_configs",
     "relative_error",
+    "stored_layers",
     "stored_weights",
 ]

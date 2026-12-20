@@ -101,6 +101,8 @@ def bake(model: nn.Module, weights: dict) -> None:
             torch.cuda.empty_cache()  # the old dtype's cached blocks are dead weight now
     for name, quantized in weights.items():
         parameter = model.get_submodule(name).weight
+        if parameter.device.type == "cpu":
+            parameter.data = parameter.data.clone()  # a checkpoint's memory-mapped weights are not ours to write into
         parameter.copy_(quantized.values.to(parameter.dtype))
 
 

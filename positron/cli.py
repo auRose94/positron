@@ -175,6 +175,9 @@ def _benchmark_options(args) -> dict:
         gptq_options={"damping": args.damping},
         skip=tuple(pattern for pattern in args.skip.split(",") if pattern),
         arc_batch_size=args.arc_batch_size,
+        frozen=args.frozen,
+        scratch_dir=args.scratch_dir,
+        memory_floor=args.memory_floor,
     )
 
 
@@ -193,6 +196,9 @@ _LLM_ARGUMENTS = (
     ("--arc-limit", {"type": int, "default": None, "help": "ARC-Easy questions to score (0 skips the task)"}),
     ("--arc-batch-size", {"type": int, "default": 16, "help": "answer continuations per forward pass when scoring ARC-Easy"}),
     ("--skip", {"default": "lm_head", "help": "comma-separated name patterns of linears to leave in float (a vision tower: add visual)"}),
+    ("--frozen", {"action": "store_true", "help": "measure posit configurations through codes-only layers; the float weights are never touched (half the bytes to stream with --offload)"}),
+    ("--scratch-dir", {"default": "positron-scratch", "help": "where originals that no checkpoint can supply are written to disk instead of memory"}),
+    ("--memory-floor", {"type": float, "default": 1.5, "help": "end the run if the system's available memory drops below this many GB (0 disables)"}),
     ("--eval-chars", {"type": int, "default": None, "help": "truncate the test text for a quick look"}),
     ("--export", {"default": None, "help": "directory to write each posit model's weight file to"}),
     ("--json", {"default": None, "help": "write the results to this file"}),
