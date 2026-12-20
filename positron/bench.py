@@ -145,6 +145,7 @@ def benchmark(
     batch_size: int = 2,
     arc_split: str | None = "validation",
     arc_limit: int | None = None,
+    arc_batch_size: int = 16,
     eval_chars: int | None = None,
     export_dir=None,
     skip: tuple[str, ...] = ("lm_head",),
@@ -169,7 +170,7 @@ def benchmark(
     def measure() -> dict:
         scores = {"perplexity": perplexity(model, tokenizer, test_text, batch_size=batch_size)}
         if arc_split:
-            scores.update(arc_easy(model, tokenizer, arc_split, arc_limit, batch_size=16, data_dir=data_dir))
+            scores.update(arc_easy(model, tokenizer, arc_split, arc_limit, batch_size=arc_batch_size, data_dir=data_dir))
         return scores
 
     weights = sum(module.weight.numel() for module in targets.values())

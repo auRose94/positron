@@ -570,6 +570,18 @@ def test_parse_configs_crosses_group_sizes_formats_and_methods():
     assert parse_configs("", "", "128", "rtn") == []
 
 
+def test_llm_command_options():
+    from positron.cli import _benchmark_options, build_parser
+
+    args = build_parser().parse_args(["llm", "--model", "Qwen/Qwen3.5-9B", "--offload", "--skip", "lm_head,visual"])
+    options = _benchmark_options(args)
+    assert args.offload and options["skip"] == ("lm_head", "visual") and options["arc_batch_size"] == 16
+    assert _benchmark_options(build_parser().parse_args(["llm", "--model", "x"]))["skip"] == ("lm_head",)
+    args = build_parser().parse_args(["llm", "--model", "x", "--arc-limit", "0", "--arc-batch-size", "64"])
+    options = _benchmark_options(args)
+    assert options["arc_split"] is None and options["arc_batch_size"] == 64
+
+
 def test_original_weights_restore_from_a_checkpoint_or_from_copies(tmp_path):
     safetensors = pytest.importorskip("safetensors.torch")
     for checkpoint in (None, str(tmp_path)):

@@ -173,6 +173,8 @@ def _benchmark_options(args) -> dict:
         eval_chars=args.eval_chars,
         export_dir=args.export,
         gptq_options={"damping": args.damping},
+        skip=tuple(pattern for pattern in args.skip.split(",") if pattern),
+        arc_batch_size=args.arc_batch_size,
     )
 
 
@@ -189,6 +191,8 @@ _LLM_ARGUMENTS = (
     ("--damping", {"type": float, "default": 0.01, "help": "gptq Hessian damping"}),
     ("--data-dir", {"default": "data/eval", "help": "directory of prepared evaluation data (see prepare-data)"}),
     ("--arc-limit", {"type": int, "default": None, "help": "ARC-Easy questions to score (0 skips the task)"}),
+    ("--arc-batch-size", {"type": int, "default": 16, "help": "answer continuations per forward pass when scoring ARC-Easy"}),
+    ("--skip", {"default": "lm_head", "help": "comma-separated name patterns of linears to leave in float (a vision tower: add visual)"}),
     ("--eval-chars", {"type": int, "default": None, "help": "truncate the test text for a quick look"}),
     ("--export", {"default": None, "help": "directory to write each posit model's weight file to"}),
     ("--json", {"default": None, "help": "write the results to this file"}),

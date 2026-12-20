@@ -192,6 +192,8 @@ under about two points is noise. `int8` is the usual alternative, a uniform
 | posit8_es1, groups of 256 | 8.671 | 0.767 | 0.747 | 1.78% | 50.2% |
 | int8, groups of 128 | 8.652 | 0.774 | 0.747 | 0.69% | 50.8% |
 | posit8_es1, groups of 128 | 8.668 | 0.770 | 0.753 | 1.74% | 50.4% |
+| posit8_es0, groups of 128 | 8.664 | 0.772 | 0.753 | 2.05% | 50.4% |
+| posit8, groups of 128 | 8.698 | 0.775 | 0.749 | 2.69% | 50.4% |
 | int8, groups of 64 | 8.653 | 0.774 | 0.744 | 0.62% | 51.6% |
 | posit8_es1, groups of 64 | 8.665 | 0.765 | 0.742 | 1.69% | 50.8% |
 
@@ -204,6 +206,15 @@ very small ones. Perplexity does not follow that number. Group scales are what
 matters for posits: going from one scale per channel to groups of 256 removes
 most of the loss, and halving the group again buys about 0.03% each time for a
 slightly larger file. The int8 grid barely reacts to group size.
+
+The exponent width matters more. `posit8` as standardized, with two exponent
+bits, is the worst choice for these weights: 0.5% above bf16 at the same size,
+where taking one bit away (`posit8_es1`) or both (`posit8_es0`) stays within
+0.15%. With the group scale putting the largest weight just under 1, extra
+exponent bits buy dynamic range these weights do not use, and cost a fraction
+bit where it matters. Those two rows come from a second run whose bf16
+baseline measured 8.652: the same model differs by about 0.004 between runs,
+which is the noise floor of all these comparisons.
 
 ## Command line
 
