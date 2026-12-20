@@ -19,6 +19,10 @@ ARC_PROMPT = "Question: {question}\nAnswer:"
 
 
 def _device(model) -> torch.device:
+    """Where the model computes: a parameter that is not offloaded to the CPU, if there is one."""
+    for parameter in model.parameters():
+        if parameter.device.type != "cpu":
+            return parameter.device
     return next(model.parameters()).device
 
 
